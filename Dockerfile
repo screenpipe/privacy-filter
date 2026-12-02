@@ -96,15 +96,15 @@ RUN useradd --system --no-create-home --uid 10001 appuser \
     && rm -rf /root/.cache/huggingface /tmp/build_download.py \
     && chown -R appuser:appuser $MODEL_DIR
 
-# Image-PII V4 detector + zero-text accessibility role-fusion head.
+# Image-PII V5 detector + zero-text accessibility role-fusion head.
 ARG IMAGE_MODELS_REPO=screenpipe/privacy-filter
-ARG IMAGE_MODELS_REVISION=6e3d5f7ea20ad43fab39a292c0f273ee13701c62
-ARG IMAGE_MODEL_FILE=rfdetr_v108b.onnx
-ARG IMAGE_MODEL_SHA256=884018d88343ab1ceb0aeb18f558bc76cac6fb7100f8760cdc28aed809e18dfd
+ARG IMAGE_MODELS_REVISION=a33dd869f9552bafd64512f54b98fe2434e8154e
+ARG IMAGE_MODEL_FILE=rfdetr_v112c.onnx
+ARG IMAGE_MODEL_SHA256=affe61d2bc790cb7c47599a0c3ac27e43fdc465e01022308e41e4c61d00cfa35
 ARG ROLE_MODEL_FILE=pii_role_fusion_v4.onnx
 ARG ROLE_MODEL_SHA256=5dec3c65565b1229b40be401fb7246f962a8099694e0cefcf13f04555ca14789
-ENV IMAGE_MODEL_PATH=/opt/rfdetr_v108b.onnx \
-    IMAGE_MODEL_ID="rfdetr_v108b" \
+ENV IMAGE_MODEL_PATH=/opt/rfdetr_v112c.onnx \
+    IMAGE_MODEL_ID="rfdetr_v112c" \
     ROLE_MODEL_PATH=/opt/pii_role_fusion_v4.onnx \
     ROLE_MODEL_ID="pii_role_fusion_v4"
 ADD --checksum=sha256:${IMAGE_MODEL_SHA256} \
