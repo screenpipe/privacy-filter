@@ -5,8 +5,8 @@
 
 CPU-only HTTP service for two PII models in a Tinfoil confidential-compute enclave:
 
-1. [`screenpipe/pii-redactor`](https://huggingface.co/screenpipe/pii-redactor) (`v50_distilled6l`), the same hash-verified text checkpoint and vocabulary remap as the desktop app. Endpoint `POST /filter`.
-2. `rfdetr_v112c` (`768×768` W16A32 Florence-2/Real10k/COCO7451 vision detector) + `pii_role_fusion_v4` (zero-text OS accessibility role-fusion head), baked from pinned SHA-256-verified `models-static` weights with the whole-frame plus four-tile screenshot policy. Endpoint `POST /image/detect`.
+1. `v53_multilingual_sensitive_int8` (`6L H=384` QInt8 XLM-R, `35.64 MB` gzip), the same SHA-256-verified text checkpoint and vocabulary remap as the desktop app. Endpoint `POST /filter`.
+2. `rfdetr_v114b` (`768×768` W16A32 layer-decoupled V5 vision detector) + `pii_role_fusion_v4` (zero-text OS accessibility role-fusion head), baked from pinned SHA-256-verified `models-static` weights with the whole-frame plus four-tile screenshot policy. Endpoint `POST /image/detect`.
 
 `tinfoil-config.yml` provisions 8 vCPUs, 16 GB RAM, and no GPU. `Dockerfile.cpu` includes ONNX Runtime CPU and neither generative-model weights nor CUDA. `PRIVACY_ONLY=true` skips both chat upstreams and makes readiness require both privacy models on CPU. The public shim exposes only the existing PII endpoints and health. Previously hosted Gemma and GLM routes are retired.
 
@@ -30,7 +30,7 @@ POST /image/detect   → {"image_b64": "<b64-jpg-or-png>", "threshold": 0.30,
                                       "bounds": {"left": 0.36, "top": 0.40, "width": 0.18, "height": 0.03}}]}
                     ←  {"detections": [{"bbox": [x, y, w, h], "label": "private_person", "score": 0.95},
                                        {"bbox": [x, y, w, h], "label": "secret",         "score": 0.91}],
-                        "latency_ms": 418, "model": "rfdetr_v112c+pii_role_fusion_v4",
+                        "latency_ms": 418, "model": "rfdetr_v114b+pii_role_fusion_v4",
                         "width": 2880, "height": 1800}
 
 ```

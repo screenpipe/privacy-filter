@@ -80,11 +80,11 @@ RUN pip install --no-cache-dir \
 # build_download.py); the resulting image hash is reproducible across
 # rebuilds and covered by Tinfoil's remote attestation measurement.
 ARG SOURCE_MODEL_ID=screenpipe/pii-redactor
-ARG SOURCE_MODEL_REVISION=c6421b1beb13d6014632f6d498c81113bee57cbd
-ARG SOURCE_MODEL_SUBFOLDER=v52_multilingual_sensitive_int8
+ARG SOURCE_MODEL_REVISION=de7eb5b344f370b26efdaf6c74471f7431072443
+ARG SOURCE_MODEL_SUBFOLDER=v53_multilingual_sensitive_int8
 ARG SOURCE_MODEL_BASE_URL=https://raw.githubusercontent.com/screenpipe/privacy-filter/${SOURCE_MODEL_REVISION}/${SOURCE_MODEL_SUBFOLDER}
 ENV MODEL_DIR=/opt/model \
-    MODEL_ID="screenpipe/pii-redactor:v52_multilingual_sensitive_int8 (qint8-onnx)"
+    MODEL_ID="screenpipe/pii-redactor:v53_multilingual_sensitive_int8 (qint8-onnx)"
 COPY build_download.py /tmp/build_download.py
 RUN useradd --system --no-create-home --uid 10001 appuser \
     && SOURCE_MODEL_BASE_URL=$SOURCE_MODEL_BASE_URL \
@@ -98,13 +98,13 @@ RUN useradd --system --no-create-home --uid 10001 appuser \
 
 # Image-PII V5 detector + zero-text accessibility role-fusion head.
 ARG IMAGE_MODELS_REPO=screenpipe/privacy-filter
-ARG IMAGE_MODELS_REVISION=a33dd869f9552bafd64512f54b98fe2434e8154e
-ARG IMAGE_MODEL_FILE=rfdetr_v112c.onnx
-ARG IMAGE_MODEL_SHA256=affe61d2bc790cb7c47599a0c3ac27e43fdc465e01022308e41e4c61d00cfa35
+ARG IMAGE_MODELS_REVISION=de7eb5b344f370b26efdaf6c74471f7431072443
+ARG IMAGE_MODEL_FILE=rfdetr_v114b.onnx
+ARG IMAGE_MODEL_SHA256=edc4a751e2f7dfce0d67f6caa6f0af4d88f1a108f6dcf7400bd0c54b0deb6c43
 ARG ROLE_MODEL_FILE=pii_role_fusion_v4.onnx
 ARG ROLE_MODEL_SHA256=5dec3c65565b1229b40be401fb7246f962a8099694e0cefcf13f04555ca14789
-ENV IMAGE_MODEL_PATH=/opt/rfdetr_v112c.onnx \
-    IMAGE_MODEL_ID="rfdetr_v112c" \
+ENV IMAGE_MODEL_PATH=/opt/rfdetr_v114b.onnx \
+    IMAGE_MODEL_ID="rfdetr_v114b" \
     ROLE_MODEL_PATH=/opt/pii_role_fusion_v4.onnx \
     ROLE_MODEL_ID="pii_role_fusion_v4"
 ADD --checksum=sha256:${IMAGE_MODEL_SHA256} \
