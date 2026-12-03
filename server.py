@@ -85,6 +85,12 @@ TEXT_WINDOW_TOKENS = max(
 #                     single H100/H200 even with long inputs.
 BATCH_WINDOW_MS = int(os.environ.get("BATCH_WINDOW_MS", "30"))
 BATCH_MAX_SIZE = int(os.environ.get("BATCH_MAX_SIZE", "16"))
+# Bound queued /filter requests so client retry storms shed fast (503) instead
+# of building multi-minute FIFO backlogs of already-timed-out callers.
+TEXT_QUEUE_MAX_SIZE = max(1, int(os.environ.get("TEXT_QUEUE_MAX_SIZE", "64")))
+TEXT_QUEUE_WAIT_TIMEOUT_S = max(
+    1.0, float(os.environ.get("TEXT_QUEUE_WAIT_TIMEOUT_S", "25.0"))
+)
 
 # ── Co-hosted model proxies ───────────────────────────────────────────────
 # One vLLM process runs in this same container (started by entrypoint.sh):
@@ -752,20 +758,35 @@ async def _text_batch_worker() -> None:
     assert _text_batch_queue is not None
     loop = asyncio.get_running_loop()
     while True:
-        first = await _text_batch_queue.get()
-        batch: List[Tuple[str, asyncio.Future]] = [first]
+        first_text, first_fut = await _text_batch_queue.get()
+        if first_fut.done():
+            continue
+        batch: List[Tuple[str, asyncio.Future]] = [(first_text, first_fut)]
         deadline = loop.time() + BATCH_WINDOW_MS / 1000.0
         while len(batch) < BATCH_MAX_SIZE:
+            # Opportunistically drain already-queued items without waiting first
+            try:
+                cand_text, cand_fut = _text_batch_queue.get_nowait()
+                if not cand_fut.done():
+                    batch.append((cand_text, cand_fut))
+                continue
+            except asyncio.QueueEmpty:
+                pass
             timeout = deadline - loop.time()
             if timeout <= 0:
                 break
             try:
-                item = await asyncio.wait_for(
+                cand_text, cand_fut = await asyncio.wait_for(
                     _text_batch_queue.get(), timeout=timeout
                 )
-                batch.append(item)
+                if not cand_fut.done():
+                    batch.append((cand_text, cand_fut))
             except asyncio.TimeoutError:
                 break
+
+        batch = [(t, f) for t, f in batch if not f.done()]
+        if not batch:
+            continue
 
         texts = [t for t, _ in batch]
         futs = [f for _, f in batch]
@@ -947,6 +968,15 @@ def _glm_down_seconds(ready: bool) -> float:
     return time.time() - (_glm_last_ok if _glm_last_ok is not None else _glm_started)
 
 
+def _live_text_queue_depth() -> int:
+    if _text_batch_queue is None:
+        return 0
+    raw_q = getattr(_text_batch_queue, "_queue", None)
+    if raw_q is None:
+        return _text_batch_queue.qsize()
+    return sum(1 for _, fut in raw_q if not fut.done())
+
+
 @app.get("/health")
 async def health() -> dict:
     gemma_ready = await _probe_gemma()
@@ -955,6 +985,7 @@ async def health() -> dict:
         "status": "ok",
         "model_ready": _session is not None,
         "model": MODEL_ID,
+        "text_queue_depth": _live_text_queue_depth(),
         "image_model_ready": _image_session is not None,
         "image_model": IMAGE_MODEL_ID,
         "role_model_ready": _role_session is not None,
@@ -1036,13 +1067,27 @@ async def filter_pii(req: FilterRequest) -> FilterResponse:
     if _session is None or _text_batch_queue is None:
         # Should never happen if startup ran to completion, but guard anyway —
         # Tinfoil may route traffic before our startup hook finishes on first boot.
-        raise HTTPException(status_code=503, detail="model not loaded yet")
+        raise HTTPException(
+            status_code=503,
+            detail="model not loaded yet",
+            headers={"x-screenpipe-text-pii-error": "model_unavailable"},
+        )
 
     text = req.text
     if len(text) > MAX_INPUT_CHARS:
         raise HTTPException(
             status_code=413,
             detail=f"text exceeds MAX_INPUT_CHARS={MAX_INPUT_CHARS}",
+        )
+
+    if _live_text_queue_depth() >= TEXT_QUEUE_MAX_SIZE:
+        raise HTTPException(
+            status_code=503,
+            detail="text filter queue overloaded",
+            headers={
+                "x-screenpipe-text-pii-error": "model_unavailable",
+                "Retry-After": "2",
+            },
         )
 
     # Per-field allow-list (canonical SpanLabel names from the desktop
@@ -1062,16 +1107,34 @@ async def filter_pii(req: FilterRequest) -> FilterResponse:
     loop = asyncio.get_running_loop()
     fut: asyncio.Future = loop.create_future()
     # Hand off to the dynamic batcher and await our slot in the next
-    # batch. The worker runs the actual OPF inference on a background
-    # thread so this await doesn't pin the event loop. char → token
-    # ratio is roughly 4:1 so 100K chars ≈ 25K tokens, well under the
-    # tokenizer's 128K cap.
+    # batch. Cancel `fut` in `finally` so client disconnects or timeouts
+    # mark the queued slot dead before `_text_batch_worker` spends CPU on it.
     await _text_batch_queue.put((filtered_text, fut))
     try:
-        raw_spans = await fut
+        raw_spans = await asyncio.wait_for(fut, timeout=TEXT_QUEUE_WAIT_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        fut.cancel()
+        raise HTTPException(
+            status_code=503,
+            detail="text filter queue wait timed out",
+            headers={
+                "x-screenpipe-text-pii-error": "model_unavailable",
+                "Retry-After": "2",
+            },
+        )
+    except asyncio.CancelledError:
+        fut.cancel()
+        raise
     except Exception as e:
         log.exception("inference failed")
-        raise HTTPException(status_code=500, detail=f"inference error: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"inference error: {e}",
+            headers={"x-screenpipe-text-pii-error": "inference_error"},
+        )
+    finally:
+        if not fut.done():
+            fut.cancel()
 
     model_spans = _merge_adjacent(
         [
