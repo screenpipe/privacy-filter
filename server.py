@@ -50,7 +50,10 @@ import logging
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from bisect import bisect_left
+from collections import Counter
+from functools import partial
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -99,17 +102,20 @@ TEXT_QUEUE_WAIT_TIMEOUT_S = max(
 # inference.tinfoil.sh path, reached separately by the gateway.
 # Explicit CPU privacy-only deployment; GPU releases retain their old defaults.
 PRIVACY_ONLY = os.environ.get("PRIVACY_ONLY", "false").lower() == "true"
+TEXT_BATCH_WORKERS = int(os.environ.get("TEXT_BATCH_WORKERS", "1")) if PRIVACY_ONLY else 1
+ORT_NUM_THREADS = int(os.environ.get("ORT_NUM_THREADS", "4"))
+TEXT_ORT_NUM_THREADS = int(os.environ.get("TEXT_ORT_NUM_THREADS", str(ORT_NUM_THREADS)))
 
 
 def _ort_providers() -> list[str]:
     return ["CPUExecutionProvider"] if PRIVACY_ONLY else ["CUDAExecutionProvider", "CPUExecutionProvider"]
 
 
-def _ort_options(ort):
+def _ort_options(ort, threads=ORT_NUM_THREADS):
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     if PRIVACY_ONLY:
-        opts.intra_op_num_threads = int(os.environ.get("ORT_NUM_THREADS", "4"))
+        opts.intra_op_num_threads = threads
         opts.inter_op_num_threads = 1
         if hasattr(ort, "ExecutionMode"):
             opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
@@ -377,6 +383,7 @@ app = FastAPI(
 # optimum wrapper — see _load_model for why).
 _session = None
 _tokenizer = None
+_extra_text_workers: list[Callable] = []
 _id2label = None
 # Dense full-tokenizer-id → pruned-embedding-row lookup for v50. The
 # tokenizer emits ids from the original XLM-R vocabulary while the model's
@@ -407,8 +414,16 @@ def _get_image_executor() -> concurrent.futures.ThreadPoolExecutor:
 
 # Dynamic-batching state. Initialized in the startup hook so the queue
 # is bound to FastAPI's running event loop.
-_text_batch_queue: "asyncio.Queue[Tuple[str, asyncio.Future]] | None" = None
+TextRequest = tuple[str, asyncio.Future, float]
+_text_batch_queue: asyncio.Queue[TextRequest] | None = None
 _text_batch_task: "asyncio.Task | None" = None
+_text_executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+# These are latency reporting buckets, independent of request admission.
+_TEXT_QUEUE_WAIT_BOUNDS_MS = (5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000)
+_text_queue_wait_counts = [0] * (len(_TEXT_QUEUE_WAIT_BOUNDS_MS) + 1)
+_text_filter_counts: Counter[str] = Counter()
+_text_filter_started_at_ns = time.time_ns()
 
 # Long-lived httpx client for the Gemma reverse proxy. Created on startup
 # so the connection pool is shared across requests (vLLM keepalive helps
@@ -471,7 +486,7 @@ def _load_model() -> None:
     30s+ for a cold start, and (b) race with health-check probes during
     deployment rollouts.
     """
-    global _session, _tokenizer, _id2label, _token_id_remap, _token_id_unk
+    global _session, _tokenizer, _id2label, _token_id_remap, _token_id_unk, _extra_text_workers
     import onnxruntime as ort
     import numpy as np
 
@@ -516,11 +531,27 @@ def _load_model() -> None:
     # CUDA EP for GPU acceleration; CPU EP as a transparent fallback so a
     # missing/mismatched CUDA stack degrades to (correct, slower) CPU
     # inference instead of crash-looping the whole container.
-    _session = ort.InferenceSession(
-        os.path.join(MODEL_DIR, "model_quantized.onnx"),
-        sess_options=_ort_options(ort),
-        providers=_ort_providers(),
-    )
+    if TEXT_BATCH_WORKERS < 1:
+        raise ValueError("TEXT_BATCH_WORKERS must be at least 1")
+
+    def new_session():
+        return ort.InferenceSession(
+            os.path.join(MODEL_DIR, "model_quantized.onnx"),
+            sess_options=_ort_options(ort, TEXT_ORT_NUM_THREADS),
+            providers=_ort_providers(),
+        )
+
+    _session = new_session()
+    # Fast tokenizers configure padding and truncation on each call. Each
+    # inference worker owns its tokenizer and ONNX thread pool.
+    _extra_text_workers = [
+        partial(
+            _opf_on_batch,
+            session=new_session(),
+            tokenizer=AutoTokenizer.from_pretrained(MODEL_DIR),
+        )
+        for _ in range(TEXT_BATCH_WORKERS - 1)
+    ]
     active = _session.get_providers()
     if not PRIVACY_ONLY and "CUDAExecutionProvider" not in active:
         log.warning(
@@ -728,94 +759,131 @@ async def _close_glm_proxy() -> None:
 
 @app.on_event("startup")
 async def _start_text_batcher() -> None:
-    """Spin up the dynamic-batching worker for /filter.
-
-    Must run AFTER `_load_model` because the worker calls into the
-    loaded `_session`. FastAPI runs startup hooks in registration
-    order, so this is fine as long as we keep it below `_load_model`.
-    """
-    global _text_batch_queue, _text_batch_task
+    """Start one batch builder after the text sessions are loaded."""
+    global _text_batch_queue, _text_batch_task, _text_executor
     _text_batch_queue = asyncio.Queue()
-    _text_batch_task = asyncio.create_task(_text_batch_worker())
+    workers: asyncio.Queue[Callable] = asyncio.Queue()
+    for infer in (_opf_on_batch, *_extra_text_workers):
+        workers.put_nowait(infer)
+    _text_executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=workers.qsize(), thread_name_prefix="text-pii"
+    )
+    _text_batch_task = asyncio.create_task(_text_batch_worker(_text_batch_queue, workers, _text_executor))
     log.info(
-        "text batcher started (window=%dms, max_size=%d)",
+        "text batcher started (window=%dms, max_size=%d, workers=%d)",
         BATCH_WINDOW_MS,
         BATCH_MAX_SIZE,
+        workers.qsize(),
     )
 
 
-async def _text_batch_worker() -> None:
-    """Pull /filter requests off the queue, fuse up to BATCH_MAX_SIZE
-    into one serialized OPF inference path, then scatter raw spans back
-    to each awaiter's future.
+@app.on_event("shutdown")
+async def _stop_text_batcher() -> None:
+    global _text_batch_queue, _text_batch_task, _text_executor
+    if _text_batch_task is not None:
+        _text_batch_task.cancel()
+        await asyncio.gather(_text_batch_task, return_exceptions=True)
+        _text_batch_task = None
+    if _text_executor is not None:
+        await asyncio.to_thread(_text_executor.shutdown)
+        _text_executor = None
+    if _text_batch_queue is not None:
+        while not _text_batch_queue.empty():
+            _, future, _ = _text_batch_queue.get_nowait()
+            future.cancel()
+        _text_batch_queue = None
 
-    Why a worker instead of `BackgroundTasks`: BackgroundTasks fire
-    after the response — we need the response to wait on the result.
-    A queue+worker also gives us natural backpressure: if the worker
-    falls behind, awaits stack up, and clients see latency rise
-    (preferable to dropped requests or unbounded RAM growth).
-    """
-    assert _text_batch_queue is not None
+
+async def _text_batch_worker(
+    requests: asyncio.Queue[TextRequest],
+    workers: asyncio.Queue[Callable],
+    executor: concurrent.futures.ThreadPoolExecutor,
+) -> None:
+    """Build batches from one FIFO whenever an inference slot is available."""
     loop = asyncio.get_running_loop()
-    while True:
-        first_text, first_fut = await _text_batch_queue.get()
-        if first_fut.done():
-            continue
-        batch: List[Tuple[str, asyncio.Future]] = [(first_text, first_fut)]
-        deadline = loop.time() + BATCH_WINDOW_MS / 1000.0
-        while len(batch) < BATCH_MAX_SIZE:
-            # Opportunistically drain already-queued items without waiting first
-            try:
-                cand_text, cand_fut = _text_batch_queue.get_nowait()
-                if not cand_fut.done():
-                    batch.append((cand_text, cand_fut))
+    running: set[asyncio.Task] = set()
+    batch: list[TextRequest] = []
+    try:
+        while True:
+            infer = await workers.get()
+            first = await requests.get()
+            if first[1].done():
+                workers.put_nowait(infer)
                 continue
-            except asyncio.QueueEmpty:
-                pass
-            timeout = deadline - loop.time()
-            if timeout <= 0:
-                break
-            try:
-                cand_text, cand_fut = await asyncio.wait_for(
-                    _text_batch_queue.get(), timeout=timeout
-                )
-                if not cand_fut.done():
-                    batch.append((cand_text, cand_fut))
-            except asyncio.TimeoutError:
-                break
+            batch = [first]
+            deadline = loop.time() + BATCH_WINDOW_MS / 1000.0
+            while len(batch) < BATCH_MAX_SIZE:
+                try:
+                    request = requests.get_nowait()
+                except asyncio.QueueEmpty:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        request = await asyncio.wait_for(requests.get(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        break
+                if not request[1].done():
+                    batch.append(request)
 
-        batch = [(t, f) for t, f in batch if not f.done()]
-        if not batch:
-            continue
-
-        texts = [t for t, _ in batch]
-        futs = [f for _, f in batch]
-        t0 = time.time()
-        try:
-            # Run OPF in the default thread executor — GPU
-            # inference blocks for hundreds of ms and would otherwise
-            # block the asyncio loop (no more requests get queued
-            # while the GPU is busy, defeating the point of batching).
-            results = await loop.run_in_executor(None, _opf_on_batch, texts)
-            elapsed_ms = (time.time() - t0) * 1000
-            if len(batch) > 1:
-                log.info(
-                    "batched %d /filter requests in %.0f ms (%.1f ms/req)",
-                    len(batch),
-                    elapsed_ms,
-                    elapsed_ms / len(batch),
-                )
-            for fut, res in zip(futs, results):
-                if not fut.done():
-                    fut.set_result(res)
-        except Exception as e:
-            log.exception("batched inference failed")
-            for fut in futs:
-                if not fut.done():
-                    fut.set_exception(e)
+            task = asyncio.create_task(_run_text_batch(batch, infer, workers, executor))
+            running.add(task)
+            task.add_done_callback(running.discard)
+            batch = []
+    finally:
+        for _, future, _ in batch:
+            future.cancel()
+        active = tuple(running)
+        for task in active:
+            task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
 
 
-def _opf_on_batch(texts: List[str]) -> List[List[dict]]:
+async def _run_text_batch(
+    batch: list[TextRequest],
+    infer: Callable,
+    workers: asyncio.Queue[Callable],
+    executor: concurrent.futures.ThreadPoolExecutor,
+) -> None:
+    active = [(text, fut, queued_at) for text, fut, queued_at in batch if not fut.done()]
+    try:
+        if not active:
+            return
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        texts, futures, enqueued = zip(*active)
+        for queued_at in enqueued:
+            wait_ms = (started - queued_at) * 1000
+            _text_queue_wait_counts[bisect_left(_TEXT_QUEUE_WAIT_BOUNDS_MS, wait_ms)] += 1
+            _text_filter_counts["queue_wait_us_total"] += round(wait_ms * 1000)
+        results = await loop.run_in_executor(executor, infer, list(texts))
+        if len(results) != len(futures):
+            raise RuntimeError("text inference returned the wrong number of results")
+        elapsed_ms = (loop.time() - started) * 1000
+        _text_filter_counts["inference_batches"] += 1
+        _text_filter_counts["inference_us_total"] += round(elapsed_ms * 1000)
+        if len(active) > 1:
+            log.info(
+                "batched %d /filter requests in %.0f ms (%.1f ms/req)",
+                len(active), elapsed_ms, elapsed_ms / len(active),
+            )
+        for future, result in zip(futures, results):
+            if not future.done():
+                future.set_result(result)
+    except asyncio.CancelledError:
+        for _, future, _ in active:
+            future.cancel()
+        raise
+    except Exception as error:
+        log.exception("batched inference failed")
+        for _, future, _ in active:
+            if not future.done():
+                future.set_exception(error)
+    finally:
+        workers.put_nowait(infer)
+
+
+def _opf_on_batch(texts: List[str], *, session=None, tokenizer=None) -> List[List[dict]]:
     """Run the ONNX text model over a batch; return one span list per
     input, each span shaped {entity_group, start, end, score} — the same
     shape OPF emitted in v0.5.x, so the batcher / `/filter` handler are
@@ -829,7 +897,9 @@ def _opf_on_batch(texts: List[str]) -> List[List[dict]]:
     aggregation returns no entities for this tokenizer.
     """
     import numpy as np
-    assert _session is not None and _tokenizer is not None and _id2label is not None
+    session = _session if session is None else session
+    tokenizer = _tokenizer if tokenizer is None else tokenizer
+    assert session is not None and tokenizer is not None and _id2label is not None
     assert _token_id_remap is not None
     # xlm-roberta-base supports only 512 positions (514 incl. CLS/SEP). A single
     # >512-token sequence makes the model's position-embedding Expand node fail
@@ -841,7 +911,7 @@ def _opf_on_batch(texts: List[str]) -> List[List[dict]]:
     # per source text by char offset. offset_mapping for an overflow window is
     # relative to its source text; overflow_to_sample_mapping says which text.
     WIN, STRIDE = TEXT_WINDOW_TOKENS, min(64, TEXT_WINDOW_TOKENS // 4)
-    enc = _tokenizer(
+    enc = tokenizer(
         texts,
         return_offsets_mapping=True,
         return_overflowing_tokens=True,
@@ -852,7 +922,7 @@ def _opf_on_batch(texts: List[str]) -> List[List[dict]]:
     )
     sample_of = list(enc["overflow_to_sample_mapping"])      # window -> source-text index
     offsets_list = enc["offset_mapping"]                     # list of (T_w, 2) char offsets
-    input_names = [mi.name for mi in _session.get_inputs() if mi.name in enc]
+    input_names = [mi.name for mi in session.get_inputs() if mi.name in enc]
 
     # Run windows grouped by exact sequence length (100% unpadded). On QInt8
     # DynamicQuantizeLinear graphs, padding short strings to 256 tokens both
@@ -874,7 +944,7 @@ def _opf_on_batch(texts: List[str]) -> List[List[dict]]:
                 remapped[valid] = _token_id_remap[values[valid]]
                 values = remapped
             feed[name] = values
-        logits_g = _session.run(None, feed)[0]               # (G, T_len, C)
+        logits_g = session.run(None, feed)[0]               # (G, T_len, C)
         shifted_g = logits_g - logits_g.max(axis=-1, keepdims=True)
         probs_g = np.exp(shifted_g)
         probs_g /= probs_g.sum(axis=-1, keepdims=True)
@@ -974,7 +1044,7 @@ def _live_text_queue_depth() -> int:
     raw_q = getattr(_text_batch_queue, "_queue", None)
     if raw_q is None:
         return _text_batch_queue.qsize()
-    return sum(1 for _, fut in raw_q if not fut.done())
+    return sum(1 for _, fut, _ in raw_q if not fut.done())
 
 
 @app.get("/health")
@@ -986,6 +1056,22 @@ async def health() -> dict:
         "model_ready": _session is not None,
         "model": MODEL_ID,
         "text_queue_depth": _live_text_queue_depth(),
+        "text_filter_stats": {
+            "started_at_ns": _text_filter_started_at_ns,
+            "workers": 1 + len(_extra_text_workers),
+            "onnx_threads_per_worker": TEXT_ORT_NUM_THREADS if PRIVACY_ONLY else None,
+            "attempted": _text_filter_counts["attempted"],
+            "completed": _text_filter_counts["completed"],
+            "queue_full": _text_filter_counts["queue_full"],
+            "wait_timeout": _text_filter_counts["wait_timeout"],
+            "model_unavailable": _text_filter_counts["model_unavailable"],
+            "inference_errors": _text_filter_counts["inference_errors"],
+            "queue_wait_us_total": _text_filter_counts["queue_wait_us_total"],
+            "queue_wait_bounds_ms": _TEXT_QUEUE_WAIT_BOUNDS_MS,
+            "queue_wait_counts": _text_queue_wait_counts.copy(),
+            "inference_batches": _text_filter_counts["inference_batches"],
+            "inference_us_total": _text_filter_counts["inference_us_total"],
+        },
         "image_model_ready": _image_session is not None,
         "image_model": IMAGE_MODEL_ID,
         "role_model_ready": _role_session is not None,
@@ -1064,9 +1150,11 @@ async def healthz() -> dict:
 
 @app.post("/filter", response_model=FilterResponse)
 async def filter_pii(req: FilterRequest) -> FilterResponse:
+    _text_filter_counts["attempted"] += 1
     if _session is None or _text_batch_queue is None:
         # Should never happen if startup ran to completion, but guard anyway —
         # Tinfoil may route traffic before our startup hook finishes on first boot.
+        _text_filter_counts["model_unavailable"] += 1
         raise HTTPException(
             status_code=503,
             detail="model not loaded yet",
@@ -1081,6 +1169,7 @@ async def filter_pii(req: FilterRequest) -> FilterResponse:
         )
 
     if _live_text_queue_depth() >= TEXT_QUEUE_MAX_SIZE:
+        _text_filter_counts["queue_full"] += 1
         raise HTTPException(
             status_code=503,
             detail="text filter queue overloaded",
@@ -1109,11 +1198,12 @@ async def filter_pii(req: FilterRequest) -> FilterResponse:
     # Hand off to the dynamic batcher and await our slot in the next
     # batch. Cancel `fut` in `finally` so client disconnects or timeouts
     # mark the queued slot dead before `_text_batch_worker` spends CPU on it.
-    await _text_batch_queue.put((filtered_text, fut))
+    _text_batch_queue.put_nowait((filtered_text, fut, loop.time()))
     try:
         raw_spans = await asyncio.wait_for(fut, timeout=TEXT_QUEUE_WAIT_TIMEOUT_S)
     except asyncio.TimeoutError:
         fut.cancel()
+        _text_filter_counts["wait_timeout"] += 1
         raise HTTPException(
             status_code=503,
             detail="text filter queue wait timed out",
@@ -1126,6 +1216,7 @@ async def filter_pii(req: FilterRequest) -> FilterResponse:
         fut.cancel()
         raise
     except Exception as e:
+        _text_filter_counts["inference_errors"] += 1
         log.exception("inference failed")
         raise HTTPException(
             status_code=500,
@@ -1164,12 +1255,14 @@ async def filter_pii(req: FilterRequest) -> FilterResponse:
         offset_map,
         deterministic_spans,
     )
-    return FilterResponse(
+    response = FilterResponse(
         redacted=redacted,
         spans=response_spans if req.include_spans else [],
         latency_ms=int((time.time() - t0) * 1000),
         model=MODEL_ID,
     )
+    _text_filter_counts["completed"] += 1
+    return response
 
 
 @app.post("/image/detect", response_model=DetectResponse)

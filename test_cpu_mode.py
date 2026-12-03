@@ -1,5 +1,7 @@
 # screenpipe — AI that knows everything you've seen, said, or heard
 # https://screenpipe.com
+import asyncio
+import threading
 import unittest
 from unittest.mock import patch
 from fastapi import HTTPException
@@ -32,9 +34,6 @@ class CpuModeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(server._ort_providers(), ["CUDAExecutionProvider", "CPUExecutionProvider"])
 
     async def test_disconnected_or_timed_out_filter_callers_are_skipped_before_onnx_inference(self):
-        import asyncio
-        import threading
-
         gate = threading.Event()
         seen_batches = []
 
@@ -77,21 +76,63 @@ class CpuModeTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(f"zombie-{i}", flat_seen)
             finally:
                 gate.set()
-                if server._text_batch_task is not None:
-                    server._text_batch_task.cancel()
+                await server._stop_text_batcher()
+
+    async def test_one_builder_can_dispatch_to_two_inference_workers(self):
+        loop = asyncio.get_running_loop()
+        first_started = asyncio.Event()
+        release_first = threading.Event()
+
+        def first_worker(texts):
+            self.assertEqual(texts, ["first request"])
+            loop.call_soon_threadsafe(first_started.set)
+            if not release_first.wait(timeout=2):
+                raise RuntimeError("second worker did not finish before the first")
+            return [[]]
+
+        def second_worker(texts):
+            self.assertEqual(texts, ["Contact alice@example.com now"])
+            return [[{"entity_group": "private_email", "start": 8, "end": 25, "score": 0.99}]]
+
+        with patch.object(server, "_session", Session()), \
+             patch.object(server, "_opf_on_batch", first_worker), \
+             patch.object(server, "_extra_text_workers", [second_worker]), \
+             patch.object(server, "BATCH_MAX_SIZE", 1):
+            completed_before = server._text_filter_counts["completed"]
+            queued_before = sum(server._text_queue_wait_counts)
+            await server._start_text_batcher()
+            first = asyncio.create_task(server.filter_pii(server.FilterRequest(text="first request")))
+            try:
+                await asyncio.wait_for(first_started.wait(), timeout=1)
+                second = await asyncio.wait_for(
+                    server.filter_pii(server.FilterRequest(text="Contact alice@example.com now")),
+                    timeout=1,
+                )
+                self.assertFalse(first.done())
+                self.assertEqual(second.redacted, "Contact [EMAIL] now")
+                release_first.set()
+                self.assertEqual((await first).redacted, "first request")
+                stats = (await server.health())["text_filter_stats"]
+                self.assertEqual(stats["workers"], 2)
+                self.assertEqual(stats["completed"] - completed_before, 2)
+                self.assertEqual(sum(stats["queue_wait_counts"]) - queued_before, 2)
+            finally:
+                release_first.set()
+                await asyncio.gather(first, return_exceptions=True)
+                await server._stop_text_batcher()
 
     async def test_filter_queue_overload_sheds_503_with_structured_header(self):
-        import asyncio
-
         with patch.object(server, "_session", Session()), \
              patch.object(server, "TEXT_QUEUE_MAX_SIZE", 2, create=True):
             q = asyncio.Queue()
             loop = asyncio.get_running_loop()
-            await q.put(("live-1", loop.create_future()))
-            await q.put(("live-2", loop.create_future()))
+            await q.put(("live-1", loop.create_future(), loop.time()))
+            await q.put(("live-2", loop.create_future(), loop.time()))
             with patch.object(server, "_text_batch_queue", q):
+                rejected_before = server._text_filter_counts["queue_full"]
                 with self.assertRaises(HTTPException) as failure:
                     await server.filter_pii(server.FilterRequest(text="overflow"))
+                self.assertEqual(server._text_filter_counts["queue_full"] - rejected_before, 1)
                 self.assertEqual(failure.exception.status_code, 503)
                 self.assertEqual(
                     (failure.exception.headers or {}).get("x-screenpipe-text-pii-error"),
