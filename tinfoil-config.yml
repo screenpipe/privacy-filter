@@ -1,14 +1,14 @@
 # screenpipe — AI that knows everything you've seen, said, or heard
 # https://screenpipe.com
 # CPU-only PII service. Generative model routes are intentionally not exposed.
-cvm-version: 0.14.0
+cvm-version: 0.14.1
 cpus: 8
 memory: 16384
 gpus: 0
 
 containers:
   - name: privacy-filter
-    image: "ghcr.io/screenpipe/privacy-filter:0.14.0-cpu.rc1@sha256:8e136fa97ec545728b4a553fe0dc42df7022c54a7d8dbc5b79cab032e77ce7af"
+    image: "ghcr.io/screenpipe/privacy-filter:0.14.1-cpu.rc1@sha256:4792c5126e714efd334f075967312d2de00e871d9959401919d8e26f15173490"
     user: "10001:999"
     env:
       - PORT: "8080"
