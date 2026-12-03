@@ -9,7 +9,7 @@ gpus: 0
 
 containers:
   - name: privacy-filter
-    image: 'ghcr.io/screenpipe/privacy-filter:0.14.4-cpu.parallel.rc1@sha256:00d4823082463eabdf5633b6f43bba80a88c7698b802a9efe33c35b55fdd6361'
+    image: 'ghcr.io/screenpipe/privacy-filter:0.14.5-cpu.dedup.rc1@sha256:adf660aad741352ab2ec20cc7122e177488d290cd5ab58d5d961020ab23c8687'
     user: "10001:999"
     env:
       - PORT: "8080"
@@ -18,6 +18,7 @@ containers:
       - ORT_NUM_THREADS: "8"
       - TEXT_BATCH_WORKERS: "1"
       - TEXT_ORT_NUM_THREADS: "8"
+      - TEXT_DEDUP_WINDOWS: "true"
       - IMAGE_MAX_CONCURRENCY: "2"
       # The 16-vCPU review run completed 1,500 requests at 30 requests/s.
       # Buffer one existing 25-second request window at that tested rate.
