@@ -17,7 +17,7 @@ containers:
       - PRIVACY_ONLY: "true"
       - ORT_NUM_THREADS: "8"
       - TEXT_BATCH_WORKERS: "1"
-      - TEXT_ORT_NUM_THREADS: "8"
+      - TEXT_ORT_NUM_THREADS: "12"
       - TEXT_DEDUP_WINDOWS: "true"
       - IMAGE_MAX_CONCURRENCY: "2"
       # The 16-vCPU review run completed 1,500 requests at 30 requests/s.
