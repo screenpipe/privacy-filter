@@ -107,7 +107,6 @@ TEXT_BATCH_WORKERS = int(os.environ.get("TEXT_BATCH_WORKERS", "1")) if PRIVACY_O
 ORT_NUM_THREADS = int(os.environ.get("ORT_NUM_THREADS", "4"))
 TEXT_ORT_NUM_THREADS = int(os.environ.get("TEXT_ORT_NUM_THREADS", str(ORT_NUM_THREADS)))
 TEXT_DEDUP_WINDOWS = os.environ.get("TEXT_DEDUP_WINDOWS", "false").lower() == "true"
-TEXT_SKIP_EXPIRED_WINDOWS = os.environ.get("TEXT_SKIP_EXPIRED_WINDOWS", "false").lower() == "true"
 
 
 def _ort_providers() -> list[str]:
@@ -855,19 +854,16 @@ async def _run_text_batch(
         if not active:
             return
         loop = asyncio.get_running_loop()
-        started = time.monotonic()
+        started = loop.time()
         texts, futures, enqueued = zip(*active)
         for queued_at in enqueued:
             wait_ms = (started - queued_at) * 1000
             _text_queue_wait_counts[bisect_left(_TEXT_QUEUE_WAIT_BOUNDS_MS, wait_ms)] += 1
             _text_filter_counts["queue_wait_us_total"] += round(wait_ms * 1000)
-        run = infer
-        if TEXT_SKIP_EXPIRED_WINDOWS:
-            run = partial(infer, deadlines=[queued_at + TEXT_QUEUE_WAIT_TIMEOUT_S for queued_at in enqueued])
-        results = await loop.run_in_executor(executor, run, list(texts))
+        results = await loop.run_in_executor(executor, infer, list(texts))
         if len(results) != len(futures):
             raise RuntimeError("text inference returned the wrong number of results")
-        elapsed_ms = (time.monotonic() - started) * 1000
+        elapsed_ms = (loop.time() - started) * 1000
         _text_filter_counts["inference_batches"] += 1
         _text_filter_counts["inference_us_total"] += round(elapsed_ms * 1000)
         if len(active) > 1:
@@ -877,10 +873,7 @@ async def _run_text_batch(
             )
         for future, result in zip(futures, results):
             if not future.done():
-                if result is None:
-                    future.set_exception(asyncio.TimeoutError())
-                else:
-                    future.set_result(result)
+                future.set_result(result)
     except asyncio.CancelledError:
         for _, future, _ in active:
             future.cancel()
@@ -916,9 +909,7 @@ def _coalesce_text_windows(feed, size):
     return {name: values[representatives] for name, values in feed.items()}, output_indices
 
 
-def _opf_on_batch(
-    texts: List[str], *, session=None, tokenizer=None, deadlines: list[float] | None = None
-) -> list[list[dict] | None]:
+def _opf_on_batch(texts: List[str], *, session=None, tokenizer=None) -> List[List[dict]]:
     """Run the ONNX text model over a batch; return one span list per
     input, each span shaped {entity_group, start, end, score} — the same
     shape OPF emitted in v0.5.x, so the batcher / `/filter` handler are
@@ -971,16 +962,7 @@ def _opf_on_batch(
     win_preds: dict[int, tuple] = {}
     evaluated_windows = 0
     evaluated_tokens = 0
-    evaluated_groups = 0
-    skipped_expired_windows = 0
     for seq_len, w_indices in by_len.items():
-        if deadlines is not None:
-            now = time.monotonic()
-            live_indices = [wi for wi in w_indices if deadlines[sample_of[wi]] > now]
-            skipped_expired_windows += len(w_indices) - len(live_indices)
-            w_indices = live_indices
-            if not w_indices:
-                continue
         feed = {}
         for name in input_names:
             values = np.asarray([enc[name][wi] for wi in w_indices], dtype=np.int64)
@@ -996,7 +978,6 @@ def _opf_on_batch(
         evaluated_rows = len(feed["input_ids"])
         evaluated_windows += evaluated_rows
         evaluated_tokens += evaluated_rows * seq_len
-        evaluated_groups += 1
         logits_g = session.run(None, feed)[0]               # (G, T_len, C)
         shifted_g = logits_g - logits_g.max(axis=-1, keepdims=True)
         probs_g = np.exp(shifted_g)
@@ -1009,15 +990,10 @@ def _opf_on_batch(
         _text_onnx_work["input_windows"] += len(sample_of)
         _text_onnx_work["evaluated_windows"] += evaluated_windows
         _text_onnx_work["evaluated_tokens"] += evaluated_tokens
-        _text_onnx_work["onnx_calls"] += evaluated_groups
-        _text_onnx_work["skipped_expired_windows"] += skipped_expired_windows
+        _text_onnx_work["onnx_calls"] += len(by_len)
 
-    decoded_at = time.monotonic()
-    expired = {i for i, deadline in enumerate(deadlines or []) if deadline <= decoded_at}
     for w in range(len(sample_of)):
         si = sample_of[w]
-        if si in expired:
-            continue
         pred_w, probs_w = win_preds[w]
         cur: Optional[dict] = None
         for t, (s, e) in enumerate(offsets_list[w]):
@@ -1039,11 +1015,7 @@ def _opf_on_batch(
                 per_text[si].append(cur)
 
     out: List[List[dict]] = []
-    for si, spans in enumerate(per_text):
-        # Never answer with partial spans if this request expired mid-batch.
-        if deadlines is not None and deadlines[si] <= time.monotonic():
-            out.append(None)
-            continue
+    for spans in per_text:
         # longest-span-first at each start, so a boundary partial (e.g. "4" of a
         # split SSN seen in one window) is dropped as contained-in / dup-of the
         # whole span recovered from the stride-overlapping window.
@@ -1143,7 +1115,6 @@ async def health() -> dict:
             "inference_us_total": _text_filter_counts["inference_us_total"],
             "onnx_work": text_onnx_work,
             "dedup_windows": TEXT_DEDUP_WINDOWS,
-            "skip_expired_windows": TEXT_SKIP_EXPIRED_WINDOWS,
         },
         "image_model_ready": _image_session is not None,
         "image_model": IMAGE_MODEL_ID,
@@ -1271,7 +1242,7 @@ async def filter_pii(req: FilterRequest) -> FilterResponse:
     # Hand off to the dynamic batcher and await our slot in the next
     # batch. Cancel `fut` in `finally` so client disconnects or timeouts
     # mark the queued slot dead before `_text_batch_worker` spends CPU on it.
-    _text_batch_queue.put_nowait((filtered_text, fut, time.monotonic()))
+    _text_batch_queue.put_nowait((filtered_text, fut, loop.time()))
     try:
         raw_spans = await asyncio.wait_for(fut, timeout=TEXT_QUEUE_WAIT_TIMEOUT_S)
     except asyncio.TimeoutError:
