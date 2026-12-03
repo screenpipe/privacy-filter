@@ -15,7 +15,7 @@ containers:
       - PORT: "8080"
       - HOME: "/home/appuser"
       - PRIVACY_ONLY: "true"
-      - ORT_NUM_THREADS: "4"
+      - ORT_NUM_THREADS: "8"
       - IMAGE_MAX_CONCURRENCY: "2"
     tmpfs:
       /tmp: size=256m,mode=1777
