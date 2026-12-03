@@ -64,7 +64,7 @@ MODEL_DIR = os.environ.get("MODEL_DIR", "/opt/model")
 # Kept as a display-only label for /health + response metadata.
 MODEL_ID = os.environ.get(
     "MODEL_ID",
-    "screenpipe/pii-redactor:v52_multilingual_sensitive_int8 (qint8-onnx)",
+    "screenpipe/pii-redactor:v53_multilingual_sensitive_int8 (qint8-onnx)",
 )
 MAX_INPUT_CHARS = int(os.environ.get("MAX_INPUT_CHARS", "100000"))  # ~25K tokens
 MAX_INPUT_TOKENS = int(os.environ.get("MAX_INPUT_TOKENS", "8192"))
@@ -124,10 +124,10 @@ _HOP_BY_HOP_HEADERS = frozenset([
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
 ])
 
-# ── Image-PII V5 detector (rfdetr_v112c 768px W16A32 + pii_role_fusion_v4) ──
+# ── Image-PII V5 detector (rfdetr_v114b 768px W16A32 + pii_role_fusion_v4) ──
 # Baked into the enclave image with pinned revision and SHA-256 checksums.
-IMAGE_MODEL_PATH = os.environ.get("IMAGE_MODEL_PATH", "/opt/rfdetr_v112c.onnx")
-IMAGE_MODEL_ID = os.environ.get("IMAGE_MODEL_ID", "rfdetr_v112c")
+IMAGE_MODEL_PATH = os.environ.get("IMAGE_MODEL_PATH", "/opt/rfdetr_v114b.onnx")
+IMAGE_MODEL_ID = os.environ.get("IMAGE_MODEL_ID", "rfdetr_v114b")
 # Optional V4 OS-accessibility role/context fusion head (~2.1 MB ONNX, ~1.4 ms CPU).
 ROLE_MODEL_PATH = os.environ.get("ROLE_MODEL_PATH", "/opt/pii_role_fusion_v4.onnx")
 ROLE_MODEL_ID = os.environ.get("ROLE_MODEL_ID", "pii_role_fusion_v4")
