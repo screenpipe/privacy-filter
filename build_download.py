@@ -40,7 +40,7 @@ except ImportError:  # pragma: no cover - optional when SOURCE_MODEL_BASE_URL is
 # swap weights inside an attested image.
 EXPECTED_SHA256: dict[str, str] = {
     "model_quantized.onnx":
-        "f8a680c8bc031b544b8b479facb3e20d97525b490620cfaf66769f1f1166348b",
+        "74db5b9a25811616428866a297664758a90db1606d3f6bee0ca570e641ce5597",
     "tokenizer.json":
         "14c7e8bf7d9b58ca061fcda93bc8d0eedd1a51ffc3af01a1ba1ef54e2154887e",
     "config.json":
