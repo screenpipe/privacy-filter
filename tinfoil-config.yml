@@ -15,7 +15,7 @@ containers:
       - PORT: "8080"
       - HOME: "/home/appuser"
       - PRIVACY_ONLY: "true"
-      - ORT_NUM_THREADS: "12"
+      - ORT_NUM_THREADS: "16"
       - IMAGE_MAX_CONCURRENCY: "2"
       # The 16-vCPU review run completed 1,500 requests at 30 requests/s.
       # Buffer one existing 25-second request window at that tested rate.
