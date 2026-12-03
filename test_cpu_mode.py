@@ -5,6 +5,8 @@ import threading
 import unittest
 from unittest.mock import patch
 from fastapi import HTTPException
+import numpy as np
+from types import SimpleNamespace
 import server
 
 
@@ -32,6 +34,63 @@ class CpuModeTests(unittest.IsolatedAsyncioTestCase):
     def test_gpu_provider_order_preserved(self):
         with patch.object(server, "PRIVACY_ONLY", False):
             self.assertEqual(server._ort_providers(), ["CUDAExecutionProvider", "CPUExecutionProvider"])
+
+    def test_coalescing_checks_every_onnx_input_and_preserves_the_window_mapping(self):
+        feed = {
+            "input_ids": np.array([[6, 7], [8, 9], [6, 7], [6, 7]], dtype=np.int64),
+            "attention_mask": np.array([[1, 1], [1, 1], [1, 0], [1, 1]], dtype=np.int64),
+        }
+        with patch.object(server, "TEXT_DEDUP_WINDOWS", True):
+            unique, mapping = server._coalesce_text_windows(feed, 4)
+        self.assertEqual(mapping, [0, 1, 2, 0])
+        self.assertEqual(len(unique["input_ids"]), 3)
+        for name, values in feed.items():
+            np.testing.assert_array_equal(unique[name][mapping], values)
+
+    def test_an_expired_multiwindow_request_never_returns_partial_spans(self):
+        clock = [0.0]
+        rows_per_call = []
+        encodings = {
+            "input_ids": [[1, 2], [1, 2, 3], [2, 3, 4]],
+            "offset_mapping": [[(0, 1), (1, 2)], [(2, 3), (3, 4), (4, 5)], [(0, 1), (1, 2), (2, 3)]],
+            "overflow_to_sample_mapping": [0, 0, 1],
+        }
+
+        def run(_outputs, feed):
+            shape = feed["input_ids"].shape
+            rows_per_call.append(shape[0])
+            clock[0] = 1.0
+            logits = np.zeros((*shape, 2), dtype=np.float32)
+            logits[..., 1] = 2
+            return [logits]
+
+        session = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(name="input_ids")], run=run)
+        with patch.object(server.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(server, "_token_id_remap", np.arange(5)), \
+             patch.object(server, "_id2label", {0: "O", 1: "I-private_email"}):
+            output = server._opf_on_batch(
+                ["abcde", "fgh"], session=session, tokenizer=lambda *_a, **_kw: encodings,
+                deadlines=[0.5, 2.0],
+            )
+        self.assertEqual(rows_per_call, [1, 1])
+        self.assertIsNone(output[0])
+        self.assertEqual([(s["start"], s["end"]) for s in output[1]], [(0, 3)])
+
+    async def test_worker_expiry_keeps_the_existing_timeout_503(self):
+        with patch.object(server, "_session", Session()), \
+             patch.object(server, "TEXT_SKIP_EXPIRED_WINDOWS", True), \
+             patch.object(server, "_opf_on_batch", lambda texts, deadlines: [None] * len(texts)), \
+             patch.object(server, "BATCH_MAX_SIZE", 1):
+            timeouts = server._text_filter_counts["wait_timeout"]
+            await server._start_text_batcher()
+            try:
+                with self.assertRaises(HTTPException) as failure:
+                    await server.filter_pii(server.FilterRequest(text="expired"))
+                self.assertEqual(failure.exception.status_code, 503)
+                self.assertEqual(failure.exception.detail, "text filter queue wait timed out")
+                self.assertEqual(server._text_filter_counts["wait_timeout"], timeouts + 1)
+            finally:
+                await server._stop_text_batcher()
 
     async def test_disconnected_or_timed_out_filter_callers_are_skipped_before_onnx_inference(self):
         gate = threading.Event()
