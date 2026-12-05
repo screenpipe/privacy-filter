@@ -98,13 +98,13 @@ RUN useradd --system --no-create-home --uid 10001 appuser \
 
 # Image-PII V5 detector + zero-text accessibility role-fusion head.
 ARG IMAGE_MODELS_REPO=screenpipe/privacy-filter
-ARG IMAGE_MODELS_REVISION=fa60392b187158e3e81226085d3967001e66b1a9
-ARG IMAGE_MODEL_FILE=rfdetr_v122a.onnx
-ARG IMAGE_MODEL_SHA256=4a77b22f80d238516ad028533af22a0dfcb91e6c14a7f329c9834866c791d56f
+ARG IMAGE_MODELS_REVISION=53c62ba346922287d481369772a8b05d25e7b5f3
+ARG IMAGE_MODEL_FILE=rfdetr_v130a.onnx
+ARG IMAGE_MODEL_SHA256=32cb076c10bd1371d058cbb88717ba5afc60abb1baf7a862281a3d28f2d80f80
 ARG ROLE_MODEL_FILE=pii_role_fusion_v4.onnx
 ARG ROLE_MODEL_SHA256=5dec3c65565b1229b40be401fb7246f962a8099694e0cefcf13f04555ca14789
-ENV IMAGE_MODEL_PATH=/opt/rfdetr_v122a.onnx \
-    IMAGE_MODEL_ID="rfdetr_v122a" \
+ENV IMAGE_MODEL_PATH=/opt/rfdetr_v130a.onnx \
+    IMAGE_MODEL_ID="rfdetr_v130a" \
     ROLE_MODEL_PATH=/opt/pii_role_fusion_v4.onnx \
     ROLE_MODEL_ID="pii_role_fusion_v4"
 ADD --checksum=sha256:${IMAGE_MODEL_SHA256} \
