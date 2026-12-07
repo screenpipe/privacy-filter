@@ -22,6 +22,6 @@ Production CPU-only PII inference service running inside a Tinfoil confidential-
 
 Before opening a PR or triggering the `privacy-filter release` GHCR workflow:
 ```bash
-python3 -m unittest test_cpu_mode test_image_tiling test_role_fusion -v
+cargo test --locked
 ```
-When changing `Dockerfile.cpu` or pinned weights, verify `python3 cpu_smoke.py` passes inside the built image and confirm the pinned SHA-256s match `screenpipe-pii-bench/models/release-manifest.json` and `crates/screenpipe-redact/`.
+When changing `Dockerfile.cpu` or pinned weights, verify `/app/privacy-filter --smoke` passes inside the built image and confirm the pinned SHA-256s match `screenpipe-pii-bench/models/release-manifest.json` and `crates/screenpipe-redact/`. (Legacy GPU `Dockerfile` retains `server.py` and its Python unittest suite.)

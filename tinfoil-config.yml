@@ -28,11 +28,11 @@ containers:
       /home/appuser: size=64m,mode=0700,uid=10001,gid=999
     restart: "always"
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4)"]
+      test: ["CMD", "/app/privacy-filter", "--healthcheck"]
       interval: "15s"
       timeout: "5s"
       retries: 10
-      start_period: "120s"
+      start_period: "30s"
 
 shim:
   upstream-port: 8080
