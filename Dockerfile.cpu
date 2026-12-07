@@ -7,7 +7,7 @@
 # Every model weight is fetched from an immutable commit SHA and verified natively by
 # BuildKit `ADD --checksum=sha256:...` for strictly reproducible Tinfoil measurements.
 
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.88-trixie AS builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates cmake pkg-config g++ \
@@ -19,7 +19,7 @@ RUN cargo test --locked && cargo build --release --locked \
     && cp /build/target/release/privacy-filter /out/privacy-filter \
     && find /build/target/release -maxdepth 2 -name 'libonnxruntime*.so*' -exec cp -a {} /out/ \;
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 ENV PRIVACY_ONLY=true \
     ORT_NUM_THREADS=4 \
     IMAGE_MAX_CONCURRENCY=2 \
