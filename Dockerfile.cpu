@@ -7,14 +7,17 @@
 # Every model weight is fetched from an immutable commit SHA and verified natively by
 # BuildKit `ADD --checksum=sha256:...` for strictly reproducible Tinfoil measurements.
 
-FROM rust:1.86-bookworm AS builder
+FROM rust:1.88-bookworm AS builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates cmake pkg-config g++ \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo test --locked && cargo build --release --locked
+RUN cargo test --locked && cargo build --release --locked \
+    && mkdir -p /out \
+    && cp /build/target/release/privacy-filter /out/privacy-filter \
+    && find /build/target/release -maxdepth 2 -name 'libonnxruntime*.so*' -exec cp -a {} /out/ \;
 
 FROM debian:bookworm-slim
 ENV PRIVACY_ONLY=true \
@@ -39,8 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir -p /app /opt/model
 
 WORKDIR /app
-COPY --from=builder /build/target/release/privacy-filter /app/privacy-filter
-COPY --from=builder /build/target/release/libonnxruntime*.so* /app/
+COPY --from=builder /out/ /app/
 
 # Text PII champion (`v61_multilingual_sensitive_int8`, pinned commit + SHA-256)
 ARG TEXT_MODELS_REVISION=fa60392b187158e3e81226085d3967001e66b1a9
