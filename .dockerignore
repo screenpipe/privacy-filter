@@ -6,5 +6,6 @@ __pycache__
 .env
 .env.*
 .DS_Store
+/target
 README.md
 tinfoil-config.yml

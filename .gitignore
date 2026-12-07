@@ -2,5 +2,6 @@
 # https://screenpipe.com
 __pycache__/
 *.pyc
+/target/
 
 /tools/tinfoil-release-check/target/
