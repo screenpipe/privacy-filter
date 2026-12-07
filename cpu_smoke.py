@@ -29,6 +29,8 @@ async def main():
             assert pub_health.json()["image_model_ready"] is True, pub_health.text
             if server.ROLE_MODEL_PATH and os.path.exists(server.ROLE_MODEL_PATH):
                 assert pub_health.json()["role_model_ready"] is True, pub_health.text
+            if server.CROP_MODEL_PATH and os.path.exists(server.CROP_MODEL_PATH):
+                assert pub_health.json()["crop_verifier_ready"] is True, pub_health.text
             timings = {}
             text = "Contact Alice Smith at alice.smith@example.com or 415-555-0123."
             for _ in range(3):

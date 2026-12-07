@@ -96,24 +96,31 @@ RUN useradd --system --no-create-home --uid 10001 appuser \
     && rm -rf /root/.cache/huggingface /tmp/build_download.py \
     && chown -R appuser:appuser $MODEL_DIR
 
-# Image-PII V5 detector + zero-text accessibility role-fusion head.
+# Image-PII V5 detector + zero-text accessibility role-fusion head + Stage-2 zero-OCR 1:1 crop verifier.
 ARG IMAGE_MODELS_REPO=screenpipe/privacy-filter
-ARG IMAGE_MODELS_REVISION=53c62ba346922287d481369772a8b05d25e7b5f3
+ARG IMAGE_MODELS_REVISION=4923da5e3e1cd38e28492818a7e7c0d560895a41
 ARG IMAGE_MODEL_FILE=rfdetr_v130a.onnx
 ARG IMAGE_MODEL_SHA256=32cb076c10bd1371d058cbb88717ba5afc60abb1baf7a862281a3d28f2d80f80
 ARG ROLE_MODEL_FILE=pii_role_fusion_v4.onnx
 ARG ROLE_MODEL_SHA256=5dec3c65565b1229b40be401fb7246f962a8099694e0cefcf13f04555ca14789
+ARG CROP_MODEL_FILE=pii_crop_verifier_v6.onnx
+ARG CROP_MODEL_SHA256=4811e6c9e0d13e66cf227addcc43a1ab29272ca8449e8c24d96b0a0cf9178529
 ENV IMAGE_MODEL_PATH=/opt/rfdetr_v130a.onnx \
     IMAGE_MODEL_ID="rfdetr_v130a" \
     ROLE_MODEL_PATH=/opt/pii_role_fusion_v4.onnx \
-    ROLE_MODEL_ID="pii_role_fusion_v4"
+    ROLE_MODEL_ID="pii_role_fusion_v4" \
+    CROP_MODEL_PATH=/opt/pii_crop_verifier_v6.onnx \
+    CROP_MODEL_ID="pii_crop_verifier_v6"
 ADD --checksum=sha256:${IMAGE_MODEL_SHA256} \
     https://raw.githubusercontent.com/${IMAGE_MODELS_REPO}/${IMAGE_MODELS_REVISION}/${IMAGE_MODEL_FILE} \
     ${IMAGE_MODEL_PATH}
 ADD --checksum=sha256:${ROLE_MODEL_SHA256} \
     https://raw.githubusercontent.com/${IMAGE_MODELS_REPO}/${IMAGE_MODELS_REVISION}/${ROLE_MODEL_FILE} \
     ${ROLE_MODEL_PATH}
-RUN chown appuser:appuser ${IMAGE_MODEL_PATH} ${ROLE_MODEL_PATH}
+ADD --checksum=sha256:${CROP_MODEL_SHA256} \
+    https://raw.githubusercontent.com/${IMAGE_MODELS_REPO}/${IMAGE_MODELS_REVISION}/${CROP_MODEL_FILE} \
+    ${CROP_MODEL_PATH}
+RUN chown appuser:appuser ${IMAGE_MODEL_PATH} ${ROLE_MODEL_PATH} ${CROP_MODEL_PATH}
 
 # Gemma 4 E2B (BF16) — chat + vision + native audio. ~10 GB on disk.
 # We serve E2B (not E4B): it has the same native-audio capability but a
@@ -155,6 +162,7 @@ RUN python3 -c "from huggingface_hub import snapshot_download; \
 RUN pip install --no-cache-dir 'transformers==5.12.1' 'pydantic>=2.12,<3' \
  && python3 -c "import transformers; from transformers import Gemma3Config, Gemma4Config, AutoTokenizer; AutoTokenizer.from_pretrained('/opt/model'); print('dep-fix OK: transformers', transformers.__version__)"
 
+COPY --chown=appuser:appuser crop_verifier.py /app/crop_verifier.py
 COPY --chown=appuser:appuser role_fusion.py /app/role_fusion.py
 COPY --chown=appuser:appuser server.py /app/server.py
 COPY --chown=appuser:appuser model_smoke.py /app/model_smoke.py

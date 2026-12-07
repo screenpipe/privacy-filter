@@ -62,6 +62,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from transformers import AutoTokenizer
 
+import crop_verifier
 import role_fusion
 
 MODEL_DIR = os.environ.get("MODEL_DIR", "/opt/model")
@@ -145,6 +146,10 @@ IMAGE_MODEL_ID = os.environ.get("IMAGE_MODEL_ID", "rfdetr_v130a")
 # Optional V4 OS-accessibility role/context fusion head (~2.1 MB ONNX, ~1.4 ms CPU).
 ROLE_MODEL_PATH = os.environ.get("ROLE_MODEL_PATH", "/opt/pii_role_fusion_v4.onnx")
 ROLE_MODEL_ID = os.environ.get("ROLE_MODEL_ID", "pii_role_fusion_v4")
+# Optional Stage-2 zero-OCR native 1:1 Strip-Transformer secret verifier (~2.37 MiB gz ONNX).
+CROP_MODEL_PATH = os.environ.get("CROP_MODEL_PATH", "/opt/pii_crop_verifier_v6.onnx")
+CROP_MODEL_ID = os.environ.get("CROP_MODEL_ID", "pii_crop_verifier_v6")
+CROP_VERIFIER_BIAS_SHIFT = float(os.environ.get("CROP_VERIFIER_BIAS_SHIFT", str(crop_verifier.DEFAULT_BIAS_SHIFT)))
 MAX_AX_NODES = int(os.environ.get("MAX_AX_NODES", "1024"))
 # Bound concurrent /image/detect workers so burst screenshot traffic cannot
 # oversubscribe CPU threads in the 8-vCPU Tinfoil enclave (2 * 4 ORT threads = 8)
@@ -396,6 +401,8 @@ _token_id_unk = 0
 _image_session = None
 # Optional V4 OS-accessibility role/context fusion ONNX session (~2.1 MB).
 _role_session = None
+# Optional Stage-2 zero-OCR native 1:1 crop verifier ONNX session (~2.37 MiB gz).
+_crop_verifier_session = None
 # Bounded worker pool for /image/detect so CPU threads never oversubscribe.
 _image_executor: "concurrent.futures.ThreadPoolExecutor | None" = None
 _image_executor_workers: int = 0
@@ -697,6 +704,43 @@ def _load_role_model() -> None:
         "role fusion model loaded in %.2fs from %s",
         time.time() - t0,
         ROLE_MODEL_PATH,
+    )
+
+
+@app.on_event("startup")
+def _load_crop_verifier_model() -> None:
+    """Load the optional Stage-2 zero-OCR native 1:1 crop verifier ONNX session."""
+    global _crop_verifier_session
+    if not CROP_MODEL_PATH or not os.path.exists(CROP_MODEL_PATH):
+        log.info(
+            "stage-2 crop verifier not present at %s — /image/detect will use Stage-1 vision scores",
+            CROP_MODEL_PATH,
+        )
+        return
+    t0 = time.time()
+    import numpy as np
+    import onnxruntime as ort
+
+    opts = _ort_options(ort)
+    providers = _ort_providers()
+    _crop_verifier_session = ort.InferenceSession(
+        CROP_MODEL_PATH,
+        sess_options=opts,
+        providers=providers,
+    )
+    try:
+        inp_name = _crop_verifier_session.get_inputs()[0].name
+        _crop_verifier_session.run(
+            None,
+            {inp_name: np.zeros((1, 4, crop_verifier.CROP_H, crop_verifier.CROP_W), dtype=np.float32)},
+        )
+    except Exception as e:
+        log.warning("stage-2 crop verifier warmup failed: %s", e)
+    log.info(
+        "stage-2 crop verifier loaded in %.2fs from %s (provider=%s)",
+        time.time() - t0,
+        CROP_MODEL_PATH,
+        _crop_verifier_session.get_providers()[0],
     )
 
 
@@ -1120,6 +1164,8 @@ async def health() -> dict:
         "image_model": IMAGE_MODEL_ID,
         "role_model_ready": _role_session is not None,
         "role_model": ROLE_MODEL_ID if _role_session is not None else None,
+        "crop_verifier_ready": _crop_verifier_session is not None,
+        "crop_verifier_model": CROP_MODEL_ID if _crop_verifier_session is not None else None,
         "image_max_concurrency": IMAGE_MAX_CONCURRENCY,
         **_pii_gpu_state(),
         "gemma_ready": gemma_ready,
@@ -1383,8 +1429,46 @@ def _detect_image_bytes(raw: bytes, req: DetectRequest) -> DetectResponse:
                 orig_h,
                 role_session=_role_session,
             )
+            if _crop_verifier_session is not None:
+                fused = crop_verifier.verify_secret_proposals(
+                    img,
+                    fused,
+                    _crop_verifier_session,
+                    bias_shift=CROP_VERIFIER_BIAS_SHIFT,
+                )
             detections = []
             for r in fused:
+                score = float(r["score"])
+                if score < req.threshold:
+                    continue
+                lbl = str(r["label"])
+                model_lbl = CANONICAL_TO_MODEL.get(lbl.lower(), lbl)
+                if allowed is not None and model_lbl not in allowed:
+                    continue
+                detections.append(
+                    ImageDetection(
+                        bbox=[int(v) for v in r["bbox"]],
+                        label=model_lbl,
+                        score=score,
+                    )
+                )
+            detections = _suppress_image_overlaps(detections)
+        elif _crop_verifier_session is not None:
+            prop_floor = min(float(req.threshold), crop_verifier.STAGE1_PROPOSAL_FLOOR)
+            raw_props = []
+            for window in _image_inference_windows(orig_w, orig_h):
+                raw_props.extend(
+                    _infer_image_proposals(img, window, prop_floor, np, Image)
+                )
+            nms_props = _suppress_raw_proposals(raw_props)
+            verified = crop_verifier.verify_secret_proposals(
+                img,
+                nms_props,
+                _crop_verifier_session,
+                bias_shift=CROP_VERIFIER_BIAS_SHIFT,
+            )
+            detections = []
+            for r in verified:
                 score = float(r["score"])
                 if score < req.threshold:
                     continue
@@ -1414,11 +1498,12 @@ def _detect_image_bytes(raw: bytes, req: DetectRequest) -> DetectResponse:
         raise HTTPException(status_code=500, detail=f"image inference error: {e}")
 
     latency_ms = int((time.time() - t0) * 1000)
-    model_used = (
-        f"{IMAGE_MODEL_ID}+{ROLE_MODEL_ID}"
-        if (has_ax and _role_session is not None)
-        else IMAGE_MODEL_ID
-    )
+    parts = [IMAGE_MODEL_ID]
+    if has_ax and _role_session is not None:
+        parts.append(ROLE_MODEL_ID)
+    if _crop_verifier_session is not None:
+        parts.append(CROP_MODEL_ID)
+    model_used = "+".join(parts)
     return DetectResponse(
         detections=detections,
         latency_ms=latency_ms,
