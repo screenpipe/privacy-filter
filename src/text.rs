@@ -346,12 +346,20 @@ impl TextStats {
     }
 }
 
+struct WorkerSessions {
+    primary: Session,
+    ensemble: Option<Session>,
+}
+
 struct TextModelShared {
     tokenizer: Tokenizer,
     id2label: Vec<String>,
     token_id_remap: Vec<i64>,
     token_id_unk: i64,
     has_token_type_ids: bool,
+    ensemble_has_token_type_ids: bool,
+    ensemble_weight: f32,
+    ensemble_max_chars: usize,
     window_tokens: usize,
     dedup_windows: bool,
     cls_id: u32,
@@ -359,7 +367,7 @@ struct TextModelShared {
 }
 
 impl TextModelShared {
-    fn load(model_dir: &Path, cfg: &Config) -> Result<(Self, Session)> {
+    fn load(model_dir: &Path, cfg: &Config) -> Result<(Self, WorkerSessions)> {
         let onnx_path = model_dir.join("model_quantized.onnx");
         let tok_path = model_dir.join("tokenizer.json");
         let cfg_path = model_dir.join("config.json");
@@ -420,24 +428,47 @@ impl TextModelShared {
             .iter()
             .any(|i| i.name() == "token_type_ids");
 
+        let ensemble = match cfg.text_ensemble_model_path.as_deref() {
+            Some(p) if p.exists() && cfg.text_ensemble_weight > 0.0 => Some(build_text_session(
+                p,
+                cfg.text_ort_num_threads,
+                cfg.ort_cpu_arena,
+            )?),
+            _ => None,
+        };
+        let ensemble_has_token_type_ids = ensemble
+            .as_ref()
+            .map(|s| s.inputs().iter().any(|i| i.name() == "token_type_ids"))
+            .unwrap_or(false);
+
         let shared = Self {
             tokenizer,
             id2label,
             token_id_remap,
             token_id_unk,
             has_token_type_ids,
+            ensemble_has_token_type_ids,
+            ensemble_weight: cfg.text_ensemble_weight,
+            ensemble_max_chars: cfg.text_ensemble_max_chars,
             window_tokens: cfg.text_window_tokens,
             dedup_windows: cfg.text_dedup_windows,
             cls_id,
             sep_id,
         };
-        Ok((shared, session))
+        Ok((
+            shared,
+            WorkerSessions {
+                primary: session,
+                ensemble,
+            },
+        ))
     }
 
-    /// Run exact unpadded length-grouped windowed inference over a batch of texts.
+    /// Run exact unpadded length-grouped windowed inference over a batch of texts,
+    /// optionally blending with the 12L-768 companion model on `< ensemble_max_chars` inputs.
     fn infer_batch(
         &self,
-        session: &mut Session,
+        sessions: &mut WorkerSessions,
         texts: &[String],
         stats: &TextStats,
     ) -> Result<Vec<Vec<RawSpan>>> {
@@ -448,13 +479,16 @@ impl TextModelShared {
 
         struct WindowItem {
             sample_idx: usize,
+            use_ensemble: bool,
             input_ids: Vec<i64>,
             offsets: Vec<(usize, usize)>, // Unicode char offsets!
         }
 
+        let has_ens = sessions.ensemble.is_some() && self.ensemble_weight > 0.0;
         let mut windows: Vec<WindowItem> = Vec::with_capacity(texts.len());
         for (si, text) in texts.iter().enumerate() {
             let cidx = CharIndex::new(text);
+            let use_ensemble = has_ens && cidx.char_len() < self.ensemble_max_chars;
             let enc = self
                 .tokenizer
                 .encode(text.as_str(), false)
@@ -480,6 +514,7 @@ impl TextModelShared {
                 offs.push((0, 0));
                 windows.push(WindowItem {
                     sample_idx: si,
+                    use_ensemble,
                     input_ids: ids,
                     offsets: offs,
                 });
@@ -504,12 +539,12 @@ impl TextModelShared {
         for (seq_len, w_indices) in by_len {
             // Optional window deduplication within exact length group (`TEXT_DEDUP_WINDOWS`).
             let (unique_rows, map_to_unique): (Vec<usize>, Vec<usize>) = if self.dedup_windows {
-                let mut seen: HashMap<&[i64], usize> = HashMap::with_capacity(w_indices.len());
+                let mut seen: HashMap<(bool, &[i64]), usize> = HashMap::with_capacity(w_indices.len());
                 let mut reps = Vec::with_capacity(w_indices.len());
                 let mut out_map = Vec::with_capacity(w_indices.len());
                 for &wi in &w_indices {
-                    let key = windows[wi].input_ids.as_slice();
-                    if let Some(&u) = seen.get(key) {
+                    let key = (windows[wi].use_ensemble, windows[wi].input_ids.as_slice());
+                    if let Some(&u) = seen.get(&key) {
                         out_map.push(u);
                     } else {
                         let u = reps.len();
@@ -537,13 +572,13 @@ impl TextModelShared {
 
             let outputs = if self.has_token_type_ids {
                 let tti_arr = Array2::<i64>::zeros((bsz, seq_len));
-                session.run(ort::inputs![
+                sessions.primary.run(ort::inputs![
                     "input_ids" => TensorRef::from_array_view(ids_arr.view())?,
                     "attention_mask" => TensorRef::from_array_view(mask_arr.view())?,
                     "token_type_ids" => TensorRef::from_array_view(tti_arr.view())?,
                 ])?
             } else {
-                session.run(ort::inputs![
+                sessions.primary.run(ort::inputs![
                     "input_ids" => TensorRef::from_array_view(ids_arr.view())?,
                     "attention_mask" => TensorRef::from_array_view(mask_arr.view())?,
                 ])?
@@ -552,7 +587,51 @@ impl TextModelShared {
             let logits = outputs[0].try_extract_array::<f32>()?;
             let shape = logits.shape();
             let n_cls = shape[2];
-            let raw_lg: Vec<f32> = logits.iter().copied().collect();
+            let mut raw_lg: Vec<f32> = logits.iter().copied().collect();
+
+            // Blend with 12L-768 companion model on `< ensemble_max_chars` rows!
+            if let Some(ens_sess) = sessions.ensemble.as_mut() {
+                let ens_row_positions: Vec<usize> = unique_rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &wi)| windows[wi].use_ensemble)
+                    .map(|(r, _)| r)
+                    .collect();
+                if !ens_row_positions.is_empty() {
+                    let e_bsz = ens_row_positions.len();
+                    let mut e_ids_flat = Vec::with_capacity(e_bsz * seq_len);
+                    for &r in &ens_row_positions {
+                        e_ids_flat.extend_from_slice(&windows[unique_rows[r]].input_ids);
+                    }
+                    let e_ids = Array2::<i64>::from_shape_vec((e_bsz, seq_len), e_ids_flat)?;
+                    let e_mask = Array2::<i64>::ones((e_bsz, seq_len));
+                    let e_out = if self.ensemble_has_token_type_ids {
+                        let e_tti = Array2::<i64>::zeros((e_bsz, seq_len));
+                        ens_sess.run(ort::inputs![
+                            "input_ids" => TensorRef::from_array_view(e_ids.view())?,
+                            "attention_mask" => TensorRef::from_array_view(e_mask.view())?,
+                            "token_type_ids" => TensorRef::from_array_view(e_tti.view())?,
+                        ])?
+                    } else {
+                        ens_sess.run(ort::inputs![
+                            "input_ids" => TensorRef::from_array_view(e_ids.view())?,
+                            "attention_mask" => TensorRef::from_array_view(e_mask.view())?,
+                        ])?
+                    };
+                    let e_logits = e_out[0].try_extract_array::<f32>()?;
+                    let e_raw: Vec<f32> = e_logits.iter().copied().collect();
+                    let w_ens = self.ensemble_weight;
+                    let w_pri = 1.0 - w_ens;
+                    let row_stride = seq_len * n_cls;
+                    for (ei, &r) in ens_row_positions.iter().enumerate() {
+                        let dst = &mut raw_lg[r * row_stride..(r + 1) * row_stride];
+                        let src = &e_raw[ei * row_stride..(ei + 1) * row_stride];
+                        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                            *d = w_pri * *d + w_ens * s;
+                        }
+                    }
+                }
+            }
 
             // Compute argmax + softmax max probability per token for each unique row.
             let mut row_decoded: Vec<(Vec<usize>, Vec<f32>)> = Vec::with_capacity(bsz);
@@ -698,6 +777,7 @@ struct QueuedTextJob {
 
 pub struct TextEngine {
     pub model_id: String,
+    pub ensemble_model_id: Option<String>,
     pub max_input_chars: usize,
     pub queue_max_size: usize,
     pub queue_wait_timeout: Duration,
@@ -719,16 +799,26 @@ impl TextEngine {
         let (shared, first_session) = TextModelShared::load(&cfg.model_dir, cfg)?;
         let shared = Arc::new(shared);
 
-        // Warm up the first session before advertising readiness.
+        let ensemble_active = first_session.ensemble.is_some();
         let mut sessions = Vec::with_capacity(cfg.text_batch_workers);
         sessions.push(first_session);
         let onnx_path = cfg.model_dir.join("model_quantized.onnx");
         for _ in 1..cfg.text_batch_workers {
-            sessions.push(build_text_session(
-                &onnx_path,
-                cfg.text_ort_num_threads,
-                cfg.ort_cpu_arena,
-            )?);
+            let primary =
+                build_text_session(&onnx_path, cfg.text_ort_num_threads, cfg.ort_cpu_arena)?;
+            let ensemble = if ensemble_active {
+                match cfg.text_ensemble_model_path.as_deref() {
+                    Some(p) if p.exists() => Some(build_text_session(
+                        p,
+                        cfg.text_ort_num_threads,
+                        cfg.ort_cpu_arena,
+                    )?),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            sessions.push(WorkerSessions { primary, ensemble });
         }
 
         let stats = Arc::new(TextStats::new(
@@ -864,8 +954,18 @@ impl TextEngine {
             });
         }
 
+        let model_id = if ensemble_active {
+            format!("{}+{}", cfg.model_id, cfg.text_ensemble_model_id)
+        } else {
+            cfg.model_id.clone()
+        };
         Ok(Arc::new(Self {
-            model_id: cfg.model_id.clone(),
+            model_id,
+            ensemble_model_id: if ensemble_active {
+                Some(cfg.text_ensemble_model_id.clone())
+            } else {
+                None
+            },
             max_input_chars: cfg.max_input_chars,
             queue_max_size: cfg.text_queue_max_size,
             queue_wait_timeout: Duration::from_secs_f64(cfg.text_queue_wait_timeout_s),

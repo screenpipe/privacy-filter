@@ -4,7 +4,7 @@
 
 [package]
 name = "privacy-filter"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2021"
 license = "MIT"
 description = "CPU-only Rust PII redaction service for Screenpipe Tinfoil confidential-compute enclaves"

@@ -12,9 +12,13 @@ pub struct Config {
     pub port: u16,
     pub privacy_only: bool,
 
-    // Text model (`v61_multilingual_sensitive_int8`)
+    // Text model (`v61_multilingual_sensitive_int8` + optional `v68a_xlmr12_wise55_int8` companion)
     pub model_dir: PathBuf,
     pub model_id: String,
+    pub text_ensemble_model_path: Option<PathBuf>,
+    pub text_ensemble_model_id: String,
+    pub text_ensemble_weight: f32,
+    pub text_ensemble_max_chars: usize,
     pub max_input_chars: usize,
     pub text_window_tokens: usize,
     pub batch_window_ms: u64,
@@ -117,6 +121,13 @@ impl Config {
                 "MODEL_ID",
                 "screenpipe/pii-redactor:v61_multilingual_sensitive_int8 (qint8-onnx)",
             ),
+            text_ensemble_model_path: env_opt_path(
+                "TEXT_ENSEMBLE_MODEL_PATH",
+                "/opt/model/v68a_xlmr12_wise55_int8.onnx",
+            ),
+            text_ensemble_model_id: env_string("TEXT_ENSEMBLE_MODEL_ID", "v68a_xlmr12_wise55_int8"),
+            text_ensemble_weight: env_f32("TEXT_ENSEMBLE_WEIGHT", 0.65).clamp(0.0, 1.0),
+            text_ensemble_max_chars: env_usize("TEXT_ENSEMBLE_MAX_CHARS", 450),
             max_input_chars: env_usize("MAX_INPUT_CHARS", 100_000),
             text_window_tokens: env_usize("TEXT_WINDOW_TOKENS", 256).clamp(3, 512),
             batch_window_ms: env_u64("BATCH_WINDOW_MS", 30),

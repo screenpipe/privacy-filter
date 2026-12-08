@@ -28,6 +28,10 @@ ENV PRIVACY_ONLY=true \
     LD_LIBRARY_PATH=/app \
     MODEL_DIR=/opt/model \
     MODEL_ID="screenpipe/pii-redactor:v61_multilingual_sensitive_int8 (qint8-onnx)" \
+    TEXT_ENSEMBLE_MODEL_PATH=/opt/model/v68a_xlmr12_wise55_int8.onnx \
+    TEXT_ENSEMBLE_MODEL_ID="v68a_xlmr12_wise55_int8" \
+    TEXT_ENSEMBLE_WEIGHT=0.65 \
+    TEXT_ENSEMBLE_MAX_CHARS=450 \
     IMAGE_MODEL_PATH=/opt/rfdetr_v130a.onnx \
     IMAGE_MODEL_ID="rfdetr_v130a" \
     ROLE_MODEL_PATH=/opt/pii_role_fusion_v4.onnx \
@@ -56,6 +60,10 @@ ADD --checksum=sha256:dd71e14a04f1e0f84c76fa5f77e1d4db026b1b7b15192b41b255ca806c
     ${TEXT_MODELS_BASE}/config.json /opt/model/config.json
 ADD --checksum=sha256:34ad6fb9d7785e6290657050d72629a4dcd996beea169202c9afae2ec532709e \
     ${TEXT_MODELS_BASE}/remap.json /opt/model/remap.json
+
+# Text PII 12L-768 companion weight (`v68a_xlmr12_wise55_int8`, pinned release asset + SHA-256)
+ADD --checksum=sha256:30d8a21adabf812fe65e1eaf8661944d8eaa5d245027cccde2560f0221ce68b2 \
+    https://github.com/screenpipe/privacy-filter/releases/download/models-v68a/v68a_xlmr12_wise55_int8.onnx /opt/model/v68a_xlmr12_wise55_int8.onnx
 
 # Vision PII V5 stack (`rfdetr_v130a` + zero-text `pii_role_fusion_v4` + Stage-2 zero-OCR `pii_crop_verifier_v8`)
 ARG IMAGE_MODELS_REVISION=b7bf18c28b98e4ab35990787b7af70cb0c186883

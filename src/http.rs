@@ -77,11 +77,18 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let text_provider = if text_ready { Some("CPUExecutionProvider") } else { None };
     let image_provider = if image_ready { Some("CPUExecutionProvider") } else { None };
 
+    let text_ensemble_model = state
+        .text
+        .as_ref()
+        .and_then(|t| t.ensemble_model_id.as_deref());
+
     Json(json!({
         "status": "ok",
         "runtime": "rust",
         "model_ready": text_ready,
-        "model": state.cfg.model_id,
+        "model": state.text.as_ref().map(|t| t.model_id.as_str()).unwrap_or(&state.cfg.model_id),
+        "text_ensemble_ready": text_ensemble_model.is_some(),
+        "text_ensemble_model": text_ensemble_model,
         "text_queue_depth": queue_depth,
         "text_filter_stats": text_stats,
         "image_model_ready": image_ready,
