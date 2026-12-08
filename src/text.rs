@@ -414,7 +414,7 @@ impl TextModelShared {
             }
         }
 
-        let session = build_text_session(&onnx_path, cfg.text_ort_num_threads)?;
+        let session = build_text_session(&onnx_path, cfg.text_ort_num_threads, cfg.ort_cpu_arena)?;
         let has_token_type_ids = session
             .inputs()
             .iter()
@@ -675,7 +675,7 @@ impl TextModelShared {
     }
 }
 
-fn build_text_session(onnx_path: &Path, num_threads: usize) -> Result<Session> {
+fn build_text_session(onnx_path: &Path, num_threads: usize, arena: bool) -> Result<Session> {
     (|| -> std::result::Result<Session, ort::Error> {
         let mut builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
@@ -683,7 +683,7 @@ fn build_text_session(onnx_path: &Path, num_threads: usize) -> Result<Session> {
             .with_intra_threads(num_threads)?
             .with_inter_threads(1)?
             .with_execution_providers([ort::ep::CPU::default()
-                .with_arena_allocator(false)
+                .with_arena_allocator(arena)
                 .build()])?;
         builder.commit_from_file(onnx_path)
     })()
@@ -724,7 +724,11 @@ impl TextEngine {
         sessions.push(first_session);
         let onnx_path = cfg.model_dir.join("model_quantized.onnx");
         for _ in 1..cfg.text_batch_workers {
-            sessions.push(build_text_session(&onnx_path, cfg.text_ort_num_threads)?);
+            sessions.push(build_text_session(
+                &onnx_path,
+                cfg.text_ort_num_threads,
+                cfg.ort_cpu_arena,
+            )?);
         }
 
         let stats = Arc::new(TextStats::new(

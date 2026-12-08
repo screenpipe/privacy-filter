@@ -91,6 +91,8 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "crop_verifier_ready": crop_ready,
         "crop_verifier_model": if crop_ready { Some(&state.cfg.crop_model_id) } else { None },
         "image_max_concurrency": state.cfg.image_max_concurrency,
+        "image_tile_workers": state.cfg.image_tile_workers,
+        "image_ort_num_threads": state.cfg.image_ort_num_threads,
         "text_provider": text_provider,
         "image_provider": image_provider,
         "text_providers": if text_ready { vec!["CPUExecutionProvider"] } else { vec![] },

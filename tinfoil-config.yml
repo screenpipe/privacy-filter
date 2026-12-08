@@ -16,6 +16,8 @@ containers:
       - HOME: "/home/appuser"
       - PRIVACY_ONLY: "true"
       - ORT_NUM_THREADS: "8"
+      - IMAGE_TILE_WORKERS: "5"
+      - IMAGE_ORT_NUM_THREADS: "3"
       - TEXT_BATCH_WORKERS: "1"
       - TEXT_ORT_NUM_THREADS: "8"
       - TEXT_DEDUP_WINDOWS: "true"

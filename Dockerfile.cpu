@@ -32,8 +32,8 @@ ENV PRIVACY_ONLY=true \
     IMAGE_MODEL_ID="rfdetr_v130a" \
     ROLE_MODEL_PATH=/opt/pii_role_fusion_v4.onnx \
     ROLE_MODEL_ID="pii_role_fusion_v4" \
-    CROP_MODEL_PATH=/opt/pii_crop_verifier_v6.onnx \
-    CROP_MODEL_ID="pii_crop_verifier_v6"
+    CROP_MODEL_PATH=/opt/pii_crop_verifier_v8.onnx \
+    CROP_MODEL_ID="pii_crop_verifier_v8"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates libstdc++6 libgomp1 \
@@ -57,17 +57,17 @@ ADD --checksum=sha256:dd71e14a04f1e0f84c76fa5f77e1d4db026b1b7b15192b41b255ca806c
 ADD --checksum=sha256:34ad6fb9d7785e6290657050d72629a4dcd996beea169202c9afae2ec532709e \
     ${TEXT_MODELS_BASE}/remap.json /opt/model/remap.json
 
-# Vision PII V5 stack (`rfdetr_v130a` + zero-text `pii_role_fusion_v4` + Stage-2 zero-OCR `pii_crop_verifier_v6`)
-ARG IMAGE_MODELS_REVISION=4923da5e3e1cd38e28492818a7e7c0d560895a41
+# Vision PII V5 stack (`rfdetr_v130a` + zero-text `pii_role_fusion_v4` + Stage-2 zero-OCR `pii_crop_verifier_v8`)
+ARG IMAGE_MODELS_REVISION=b7bf18c28b98e4ab35990787b7af70cb0c186883
 ARG IMAGE_MODELS_BASE=https://raw.githubusercontent.com/screenpipe/privacy-filter/${IMAGE_MODELS_REVISION}
 ADD --checksum=sha256:32cb076c10bd1371d058cbb88717ba5afc60abb1baf7a862281a3d28f2d80f80 \
     ${IMAGE_MODELS_BASE}/rfdetr_v130a.onnx /opt/rfdetr_v130a.onnx
 ADD --checksum=sha256:5dec3c65565b1229b40be401fb7246f962a8099694e0cefcf13f04555ca14789 \
     ${IMAGE_MODELS_BASE}/pii_role_fusion_v4.onnx /opt/pii_role_fusion_v4.onnx
-ADD --checksum=sha256:4811e6c9e0d13e66cf227addcc43a1ab29272ca8449e8c24d96b0a0cf9178529 \
-    ${IMAGE_MODELS_BASE}/pii_crop_verifier_v6.onnx /opt/pii_crop_verifier_v6.onnx
+ADD --checksum=sha256:ef6b7ae61489ca6237a28124cd142c51dd9fb7532519000d0f95b25f25cc4258 \
+    ${IMAGE_MODELS_BASE}/pii_crop_verifier_v8.onnx /opt/pii_crop_verifier_v8.onnx
 
-RUN chown -R appuser:appuser /app /opt/model /opt/rfdetr_v130a.onnx /opt/pii_role_fusion_v4.onnx /opt/pii_crop_verifier_v6.onnx \
+RUN chown -R appuser:appuser /app /opt/model /opt/rfdetr_v130a.onnx /opt/pii_role_fusion_v4.onnx /opt/pii_crop_verifier_v8.onnx \
     && /app/privacy-filter --smoke
 
 USER 10001

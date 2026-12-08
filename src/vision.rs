@@ -44,6 +44,7 @@ pub struct VisionEngine {
     pub max_image_bytes: usize,
     pub max_ax_nodes: usize,
     tiled_inference: bool,
+    tile_workers: usize,
     input_size: u32,
     crop_bias_shift: f32,
     image_sessions: Vec<Mutex<Session>>,
@@ -53,7 +54,7 @@ pub struct VisionEngine {
     next_slot: std::sync::atomic::AtomicUsize,
 }
 
-fn create_cpu_session(path: &Path, threads: usize) -> Result<Session> {
+fn create_cpu_session(path: &Path, threads: usize, arena: bool) -> Result<Session> {
     (|| -> std::result::Result<Session, ort::Error> {
         let mut builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
@@ -61,7 +62,7 @@ fn create_cpu_session(path: &Path, threads: usize) -> Result<Session> {
             .with_intra_threads(threads)?
             .with_inter_threads(1)?
             .with_execution_providers([ort::ep::CPU::default()
-                .with_arena_allocator(false)
+                .with_arena_allocator(arena)
                 .build()])?;
         builder.commit_from_file(path)
     })()
@@ -143,12 +144,15 @@ pub fn suppress_overlaps(mut regions: Vec<ImageRegion>) -> Vec<ImageRegion> {
 impl VisionEngine {
     pub fn load(cfg: &Config) -> Result<Arc<Self>> {
         let t0 = Instant::now();
-        // Pool `image_max_concurrency` sessions so concurrent `/image/detect` calls run truly in parallel!
-        let mut image_sessions = Vec::with_capacity(cfg.image_max_concurrency);
-        for _ in 0..cfg.image_max_concurrency {
+        // Pool enough sessions so either all tiles of one large desktop capture run in parallel
+        // (`IMAGE_TILE_WORKERS`) or concurrent `/image/detect` requests run in parallel without stalling.
+        let pool_size = cfg.image_max_concurrency.max(cfg.image_tile_workers).max(1);
+        let mut image_sessions = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
             image_sessions.push(Mutex::new(create_cpu_session(
                 &cfg.image_model_path,
-                cfg.ort_num_threads,
+                cfg.image_ort_num_threads,
+                cfg.ort_cpu_arena,
             )?));
         }
         let input_size = {
@@ -166,14 +170,15 @@ impl VisionEngine {
             elapsed_ms = t0.elapsed().as_millis(),
             input_size,
             sessions = image_sessions.len(),
-            threads = cfg.ort_num_threads,
+            tile_workers = cfg.image_tile_workers,
+            threads = cfg.image_ort_num_threads,
             path = %cfg.image_model_path.display(),
             "loaded vision RF-DETR ONNX model"
         );
 
         let role_session = match cfg.role_model_path.as_deref() {
             Some(p) if p.exists() => {
-                let mut rs = create_cpu_session(p, 1)?;
+                let mut rs = create_cpu_session(p, 1, cfg.ort_cpu_arena)?;
                 let bf = Array3::<f32>::zeros((1, MAX_PROPOSALS, BOX_FEAT_DIM_V46));
                 let nf = Array3::<f32>::zeros((1, MAX_NODES, NODE_FEAT_DIM));
                 let rf = Array4::<f32>::zeros((1, MAX_PROPOSALS, MAX_NODES, REL_FEAT_DIM));
@@ -190,7 +195,7 @@ impl VisionEngine {
 
         let crop_session = match cfg.crop_model_path.as_deref() {
             Some(p) if p.exists() => {
-                let mut cs = create_cpu_session(p, cfg.ort_num_threads.min(4))?;
+                let mut cs = create_cpu_session(p, cfg.ort_num_threads.min(4), cfg.ort_cpu_arena)?;
                 let dummy = Array4::<f32>::zeros((1, 4, CROP_H, CROP_W));
                 let in_name = cs.inputs()[0].name().to_string();
                 let _ = cs.run(ort::inputs![in_name => TensorRef::from_array_view(dummy.view())?])?;
@@ -207,6 +212,7 @@ impl VisionEngine {
             max_image_bytes: cfg.max_image_bytes,
             max_ax_nodes: cfg.max_ax_nodes,
             tiled_inference: cfg.image_tiled_inference,
+            tile_workers: cfg.image_tile_workers,
             input_size,
             crop_bias_shift: cfg.crop_verifier_bias_shift,
             image_sessions,
@@ -264,19 +270,11 @@ impl VisionEngine {
         let has_ax = prepared_ax.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
 
         let t0 = Instant::now();
-        let slot = self
-            .next_slot
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % self.image_sessions.len();
-
         let windows = inference_windows(orig_w, orig_h, self.input_size, self.tiled_inference);
 
         let regions: Vec<ImageRegion> = if let Some(nodes) = prepared_ax.as_deref().filter(|n| !n.is_empty()) {
             let prop_floor = threshold.min(ROLE_PROPOSAL_FLOOR);
-            let mut raw_props = Vec::new();
-            for &(ox, oy, ww, wh) in &windows {
-                raw_props.extend(self.infer_window_proposals(slot, &img, ox, oy, ww, wh, prop_floor)?);
-            }
+            let raw_props = self.infer_all_windows(&img, &windows, prop_floor)?;
             let nms_props = suppress_proposal_overlaps(raw_props, IMAGE_TILE_NMS_IOU);
             let mut fused = if let Some(role_mtx) = &self.role_session {
                 self.run_role_fusion(role_mtx, &nms_props, nodes, orig_w, orig_h, threshold)?
@@ -306,10 +304,7 @@ impl VisionEngine {
             } else {
                 threshold
             };
-            let mut raw_props = Vec::new();
-            for &(ox, oy, ww, wh) in &windows {
-                raw_props.extend(self.infer_window_proposals(slot, &img, ox, oy, ww, wh, prop_floor)?);
-            }
+            let raw_props = self.infer_all_windows(&img, &windows, prop_floor)?;
             let nms_props = suppress_proposal_overlaps(raw_props, IMAGE_TILE_NMS_IOU);
             let mut regs: Vec<ImageRegion> = nms_props
                 .into_iter()
@@ -359,6 +354,52 @@ impl VisionEngine {
             width: orig_w,
             height: orig_h,
         })
+    }
+
+    fn infer_all_windows(
+        &self,
+        img: &image::RgbImage,
+        windows: &[(u32, u32, u32, u32)],
+        prop_floor: f32,
+    ) -> Result<Vec<VisionProposal>> {
+        let base_slot = self
+            .next_slot
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n_sessions = self.image_sessions.len();
+        if self.tile_workers <= 1 || windows.len() <= 1 || n_sessions <= 1 {
+            let slot = base_slot % n_sessions;
+            let mut out = Vec::new();
+            for &(ox, oy, ww, wh) in windows {
+                out.extend(self.infer_window_proposals(slot, img, ox, oy, ww, wh, prop_floor)?);
+            }
+            return Ok(out);
+        }
+
+        // Run up to `min(windows.len(), tile_workers, n_sessions)` tiles concurrently across
+        // distinct pooled sessions, then flatten in exact window index order for deterministic NMS.
+        let parallel_n = windows.len().min(self.tile_workers).min(n_sessions);
+        let mut results: Vec<Result<Vec<VisionProposal>>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(windows.len());
+            for (wi, &(ox, oy, ww, wh)) in windows.iter().enumerate() {
+                let slot = (base_slot + (wi % parallel_n)) % n_sessions;
+                handles.push(scope.spawn(move || {
+                    self.infer_window_proposals(slot, img, ox, oy, ww, wh, prop_floor)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow!("vision tile worker panicked")))
+                })
+                .collect()
+        });
+
+        let mut out = Vec::new();
+        for r in results.drain(..) {
+            out.extend(r?);
+        }
+        Ok(out)
     }
 
     fn infer_window_proposals(

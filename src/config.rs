@@ -23,6 +23,7 @@ pub struct Config {
     pub text_queue_wait_timeout_s: f64,
     pub text_batch_workers: usize,
     pub ort_num_threads: usize,
+    pub ort_cpu_arena: bool,
     pub text_ort_num_threads: usize,
     pub text_dedup_windows: bool,
 
@@ -36,6 +37,8 @@ pub struct Config {
     pub crop_verifier_bias_shift: f32,
     pub max_ax_nodes: usize,
     pub image_max_concurrency: usize,
+    pub image_tile_workers: usize,
+    pub image_ort_num_threads: usize,
     pub max_image_bytes: usize,
     pub image_tiled_inference: bool,
 }
@@ -103,6 +106,8 @@ impl Config {
         };
         let image_max_concurrency =
             env_usize("IMAGE_MAX_CONCURRENCY", if privacy_only { 2 } else { 4 }).max(1);
+        let image_tile_workers = env_usize("IMAGE_TILE_WORKERS", 1).clamp(1, 5);
+        let image_ort_num_threads = env_usize("IMAGE_ORT_NUM_THREADS", ort_num_threads).max(1);
 
         Self {
             port: env_usize("PORT", 8080) as u16,
@@ -120,6 +125,7 @@ impl Config {
             text_queue_wait_timeout_s: env_f64("TEXT_QUEUE_WAIT_TIMEOUT_S", 25.0).max(1.0),
             text_batch_workers,
             ort_num_threads,
+            ort_cpu_arena: env_bool("ORT_CPU_ARENA", true),
             text_ort_num_threads,
             text_dedup_windows: env_bool("TEXT_DEDUP_WINDOWS", false),
             image_model_path: PathBuf::from(env_string(
@@ -129,11 +135,13 @@ impl Config {
             image_model_id: env_string("IMAGE_MODEL_ID", "rfdetr_v130a"),
             role_model_path: env_opt_path("ROLE_MODEL_PATH", "/opt/pii_role_fusion_v4.onnx"),
             role_model_id: env_string("ROLE_MODEL_ID", "pii_role_fusion_v4"),
-            crop_model_path: env_opt_path("CROP_MODEL_PATH", "/opt/pii_crop_verifier_v6.onnx"),
-            crop_model_id: env_string("CROP_MODEL_ID", "pii_crop_verifier_v6"),
+            crop_model_path: env_opt_path("CROP_MODEL_PATH", "/opt/pii_crop_verifier_v8.onnx"),
+            crop_model_id: env_string("CROP_MODEL_ID", "pii_crop_verifier_v8"),
             crop_verifier_bias_shift: env_f32("CROP_VERIFIER_BIAS_SHIFT", crate::crop_verifier::DEFAULT_BIAS_SHIFT),
             max_ax_nodes: env_usize("MAX_AX_NODES", 1024),
             image_max_concurrency,
+            image_tile_workers,
+            image_ort_num_threads,
             max_image_bytes: env_usize("MAX_IMAGE_BYTES", 20_000_000),
             image_tiled_inference: env_bool("IMAGE_TILED_INFERENCE", true),
         }
