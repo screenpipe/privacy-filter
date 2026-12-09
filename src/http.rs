@@ -73,6 +73,10 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         Some(t) => (t.stats.queue_depth(), serde_json::to_value(t.stats.snapshot()).unwrap_or(json!({}))),
         None => (0, json!({})),
     };
+    let image_stats = match &state.vision {
+        Some(v) => serde_json::to_value(v.stats.snapshot()).unwrap_or(json!({})),
+        None => json!({}),
+    };
 
     let text_provider = if text_ready { Some("CPUExecutionProvider") } else { None };
     let image_provider = if image_ready { Some("CPUExecutionProvider") } else { None };
@@ -100,6 +104,7 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "image_max_concurrency": state.cfg.image_max_concurrency,
         "image_tile_workers": state.cfg.image_tile_workers,
         "image_ort_num_threads": state.cfg.image_ort_num_threads,
+        "image_detect_stats": image_stats,
         "text_provider": text_provider,
         "image_provider": image_provider,
         "text_providers": if text_ready { vec!["CPUExecutionProvider"] } else { vec![] },

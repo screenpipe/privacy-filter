@@ -9,6 +9,7 @@
 //! - Bounded concurrency (`IMAGE_MAX_CONCURRENCY`) so screenshot bursts never starve `/filter`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -16,6 +17,7 @@ use anyhow::{anyhow, Result};
 use ndarray::{Array3, Array4};
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::TensorRef;
+use serde::Serialize;
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
@@ -37,12 +39,132 @@ const NUM_CLASSES: usize = 12;
 const NUM_QUERIES: usize = 300;
 const IMAGE_TILE_NMS_IOU: f32 = 0.55;
 
+/// Lock-free operational telemetry for `/image/detect` (exposed in `GET /health`).
+/// Stores aggregate counts and timing only — zero raw pixels or PII.
+#[derive(Default)]
+pub struct ImageDetectStats {
+    attempted: AtomicU64,
+    completed: AtomicU64,
+    errors: AtomicU64,
+    in_flight: AtomicU64,
+    queue_wait_us_total: AtomicU64,
+    inference_us_total: AtomicU64,
+    detections_total: AtomicU64,
+    frames_with_detections: AtomicU64,
+    /// Sum of per-frame masked area in basis points (`0..=10000`, where `100 = 1.00%`).
+    masked_area_bps_total: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImageDetectStatsSnapshot {
+    pub attempted: u64,
+    pub completed: u64,
+    pub errors: u64,
+    pub in_flight: u64,
+    pub queue_wait_us_total: u64,
+    pub inference_us_total: u64,
+    pub avg_queue_wait_ms: f64,
+    pub avg_inference_ms: f64,
+    pub detections_total: u64,
+    pub frames_with_detections: u64,
+    pub detection_rate_pct: f64,
+    pub avg_masked_area_pct: f64,
+}
+
+impl ImageDetectStats {
+    pub fn record_attempt(&self) {
+        self.attempted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_in_flight_enter(&self) {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_in_flight_exit(&self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn record_queue_wait_us(&self, us: u64) {
+        self.queue_wait_us_total.fetch_add(us, Ordering::Relaxed);
+    }
+
+    pub fn record_error(&self) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_success(&self, inference_us: u64, resp: &DetectResponse) {
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        self.inference_us_total
+            .fetch_add(inference_us, Ordering::Relaxed);
+        let n_det = resp.detections.len() as u64;
+        if n_det > 0 {
+            self.detections_total.fetch_add(n_det, Ordering::Relaxed);
+            self.frames_with_detections.fetch_add(1, Ordering::Relaxed);
+            let frame_area = (resp.width as u64).saturating_mul(resp.height as u64);
+            if frame_area > 0 {
+                let box_area: u64 = resp
+                    .detections
+                    .iter()
+                    .map(|d| (d.bbox[2] as u64).saturating_mul(d.bbox[3] as u64))
+                    .sum();
+                let bps = ((box_area.saturating_mul(10_000)) / frame_area).min(10_000);
+                self.masked_area_bps_total.fetch_add(bps, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> ImageDetectStatsSnapshot {
+        let attempted = self.attempted.load(Ordering::Relaxed);
+        let completed = self.completed.load(Ordering::Relaxed);
+        let errors = self.errors.load(Ordering::Relaxed);
+        let in_flight = self.in_flight.load(Ordering::Relaxed);
+        let queue_wait_us_total = self.queue_wait_us_total.load(Ordering::Relaxed);
+        let inference_us_total = self.inference_us_total.load(Ordering::Relaxed);
+        let detections_total = self.detections_total.load(Ordering::Relaxed);
+        let frames_with_detections = self.frames_with_detections.load(Ordering::Relaxed);
+        let masked_area_bps_total = self.masked_area_bps_total.load(Ordering::Relaxed);
+        let denom = completed.max(1) as f64;
+        let round2 = |v: f64| (v * 100.0).round() / 100.0;
+        ImageDetectStatsSnapshot {
+            attempted,
+            completed,
+            errors,
+            in_flight,
+            queue_wait_us_total,
+            inference_us_total,
+            avg_queue_wait_ms: if completed > 0 {
+                round2(queue_wait_us_total as f64 / denom / 1000.0)
+            } else {
+                0.0
+            },
+            avg_inference_ms: if completed > 0 {
+                round2(inference_us_total as f64 / denom / 1000.0)
+            } else {
+                0.0
+            },
+            detections_total,
+            frames_with_detections,
+            detection_rate_pct: if completed > 0 {
+                round2(frames_with_detections as f64 * 100.0 / denom)
+            } else {
+                0.0
+            },
+            avg_masked_area_pct: if completed > 0 {
+                round2(masked_area_bps_total as f64 / denom / 100.0)
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
 pub struct VisionEngine {
     pub image_model_id: String,
     pub role_model_id: String,
     pub crop_model_id: String,
     pub max_image_bytes: usize,
     pub max_ax_nodes: usize,
+    pub stats: ImageDetectStats,
     tiled_inference: bool,
     tile_workers: usize,
     input_size: u32,
@@ -51,7 +173,7 @@ pub struct VisionEngine {
     role_session: Option<Mutex<Session>>,
     crop_session: Option<Mutex<Session>>,
     semaphore: Arc<Semaphore>,
-    next_slot: std::sync::atomic::AtomicUsize,
+    next_slot: AtomicUsize,
 }
 
 fn create_cpu_session(path: &Path, threads: usize, arena: bool) -> Result<Session> {
@@ -211,6 +333,7 @@ impl VisionEngine {
             crop_model_id: cfg.crop_model_id.clone(),
             max_image_bytes: cfg.max_image_bytes,
             max_ax_nodes: cfg.max_ax_nodes,
+            stats: ImageDetectStats::default(),
             tiled_inference: cfg.image_tiled_inference,
             tile_workers: cfg.image_tile_workers,
             input_size,
@@ -219,7 +342,7 @@ impl VisionEngine {
             role_session,
             crop_session,
             semaphore: Arc::new(Semaphore::new(cfg.image_max_concurrency)),
-            next_slot: std::sync::atomic::AtomicUsize::new(0),
+            next_slot: AtomicUsize::new(0),
         }))
     }
 
@@ -238,18 +361,42 @@ impl VisionEngine {
         labels: Option<Vec<String>>,
         ax_nodes: Option<Vec<AxNode>>,
     ) -> Result<DetectResponse> {
+        self.stats.record_attempt();
+        let t_wait = Instant::now();
         let _permit = self
             .semaphore
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| anyhow!("image semaphore closed"))?;
+            .map_err(|_| {
+                self.stats.record_error();
+                anyhow!("image semaphore closed")
+            })?;
+        self.stats
+            .record_queue_wait_us(t_wait.elapsed().as_micros() as u64);
+        self.stats.record_in_flight_enter();
+        let t_inf = Instant::now();
         let engine = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
+        let res = tokio::task::spawn_blocking(move || {
             engine.detect_bytes_sync(&raw, threshold, labels.as_deref(), ax_nodes.as_deref())
         })
-        .await
-        .map_err(|e| anyhow!("image worker join error: {e}"))?
+        .await;
+        self.stats.record_in_flight_exit();
+        match res {
+            Ok(Ok(resp)) => {
+                self.stats
+                    .record_success(t_inf.elapsed().as_micros() as u64, &resp);
+                Ok(resp)
+            }
+            Ok(Err(e)) => {
+                self.stats.record_error();
+                Err(e)
+            }
+            Err(e) => {
+                self.stats.record_error();
+                Err(anyhow!("image worker join error: {e}"))
+            }
+        }
     }
 
     pub fn detect_bytes_sync(
@@ -625,5 +772,49 @@ mod tests {
         assert_eq!(big[0], (0, 0, 1920, 1080));
         let untiled = inference_windows(1920, 1080, 768, false);
         assert_eq!(untiled.len(), 1);
+    }
+
+    #[test]
+    fn image_detect_stats_tracks_latency_detections_and_masked_area() {
+        let stats = ImageDetectStats::default();
+        stats.record_attempt();
+        stats.record_queue_wait_us(5_000);
+        stats.record_success(
+            1_500_000,
+            &DetectResponse {
+                detections: vec![ImageDetection {
+                    bbox: [0, 0, 100, 100],
+                    label: "secret".to_string(),
+                    score: 0.91,
+                }],
+                latency_ms: 1500,
+                model: "rfdetr_v130a".to_string(),
+                width: 1000,
+                height: 1000,
+            },
+        );
+        stats.record_attempt();
+        stats.record_queue_wait_us(1_000);
+        stats.record_success(
+            1_000_000,
+            &DetectResponse {
+                detections: vec![],
+                latency_ms: 1000,
+                model: "rfdetr_v130a".to_string(),
+                width: 1000,
+                height: 1000,
+            },
+        );
+        let snap = stats.snapshot();
+        assert_eq!(snap.attempted, 2);
+        assert_eq!(snap.completed, 2);
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.detections_total, 1);
+        assert_eq!(snap.frames_with_detections, 1);
+        assert!((snap.detection_rate_pct - 50.0).abs() < 1e-6);
+        assert!((snap.avg_inference_ms - 1250.0).abs() < 1e-6);
+        assert!((snap.avg_queue_wait_ms - 3.0).abs() < 1e-6);
+        // Frame 1 masked 1.00% (100x100 / 1000x1000), Frame 2 masked 0.00% => avg 0.50%.
+        assert!((snap.avg_masked_area_pct - 0.50).abs() < 1e-6);
     }
 }
