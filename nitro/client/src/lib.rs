@@ -92,9 +92,10 @@ async fn connect(
 }
 
 fn trusted_signer() -> Result<Signer> {
-    let value = env!(
-        "PII_SIGNER_PCR8",
-        "build with the trusted PII signing certificate PCR8"
+    // SHA-384 over the Nitro PCR prefix and the production signing certificate.
+    // Test builds can supply a dedicated signer without changing client calls.
+    let value = option_env!("PII_SIGNER_PCR8").unwrap_or(
+        "51776461191954f2eca1356e196cd9c106dfe91168b65e836adb21cc49190623a24f1383648701afb10b5557fd27aba5",
     );
     let mut bytes = [0; 48];
     hex::decode_to_slice(value, &mut bytes).context("invalid PII signer fingerprint")?;
