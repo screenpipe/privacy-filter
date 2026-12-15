@@ -13,7 +13,7 @@ set -eu
 
 docker run --rm -v "$PWD":/build -v registry:/usr/local/cargo/registry -w /build \
   -e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-  rust:1.94-trixie@sha256:652612f07bfbbdfa3af34761c1e435094c00dde4a98036132fca28c7bb2b165c cargo build --release --locked --features nitro --bin nitro-pii
+  rust:1.94-trixie@sha256:652612f07bfbbdfa3af34761c1e435094c00dde4a98036132fca28c7bb2b165c bash -ec 'cargo test --locked && cargo build --release --locked --features nitro --bin nitro-pii'
 
 docker build -t nitro-pii -f - target/release <<'DOCKER'
 FROM pii-assets

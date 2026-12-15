@@ -475,6 +475,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nitro_attest",
+ "pem",
  "rcgen",
  "ring",
  "time",

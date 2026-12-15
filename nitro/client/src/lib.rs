@@ -91,15 +91,30 @@ async fn connect(
     Ok(stream)
 }
 
-fn trusted_signer() -> Result<Signer> {
-    // SHA-384 over the Nitro PCR prefix and the production signing certificate.
-    // Test builds can supply a dedicated signer without changing client calls.
-    let value = option_env!("PII_SIGNER_PCR8").unwrap_or(
-        "51776461191954f2eca1356e196cd9c106dfe91168b65e836adb21cc49190623a24f1383648701afb10b5557fd27aba5",
-    );
+fn signer_pcr8() -> Result<Signer> {
+    use ring::digest::{digest, Context, SHA384};
+    let cert = pem::parse(include_bytes!("../../signer.pem"))?;
+    // Nitro extends the initially zero PCR with the digest of the DER certificate.
+    let mut pcr = Context::new(&SHA384);
+    pcr.update(&[0; 48]);
+    pcr.update(digest(&SHA384, cert.contents()).as_ref());
     let mut bytes = [0; 48];
-    hex::decode_to_slice(value, &mut bytes).context("invalid PII signer fingerprint")?;
+    bytes.copy_from_slice(pcr.finish().as_ref());
     Ok(bytes)
+}
+
+fn trusted_signer() -> Result<Signer> {
+    if let Some(value) = option_env!("PII_SIGNER_PCR8") {
+        let mut bytes = [0; 48];
+        hex::decode_to_slice(value, &mut bytes).context("invalid PII signer fingerprint")?;
+        return Ok(bytes);
+    }
+    signer_pcr8()
+}
+
+#[test]
+fn matches_nitro_cli_signing_certificate_measurement() {
+    assert_eq!(hex::encode(signer_pcr8().unwrap()), "fad0b51d5e3bc03f479cbc27c5e198076b52eefdbc8a6b2ad9eab367f50e17a0b488c19e06b7e22b13751b004f9b0cdb");
 }
 
 /// Keep one client per endpoint for the lifetime of the application.
