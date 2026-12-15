@@ -860,6 +860,61 @@ pub enum FilterError {
     Inference(String),
 }
 
+/// Dequeue a single bounded batch while holding `rx_shared` for the entire
+/// `recv() + coalesce` window so sibling workers cannot grab the mutex and
+/// block in an unbounded `recv().await` while this worker is still coalescing.
+async fn dequeue_text_batch(
+    rx_shared: &Arc<tokio::sync::Mutex<mpsc::Receiver<QueuedTextJob>>>,
+    stats: &TextStats,
+    batch_max: usize,
+    batch_win: Duration,
+) -> Option<Vec<QueuedTextJob>> {
+    let mut guard = rx_shared.lock().await;
+    let first_job = guard.recv().await?;
+    stats.live_queue_depth.fetch_sub(1, Ordering::Relaxed);
+
+    let mut batch = Vec::with_capacity(batch_max);
+    if !first_job.reply.is_closed() {
+        batch.push(first_job);
+    }
+
+    if batch_max > 1 {
+        // Fast-path drain any already-queued items without sleeping.
+        while batch.len() < batch_max {
+            match guard.try_recv() {
+                Ok(job) => {
+                    stats.live_queue_depth.fetch_sub(1, Ordering::Relaxed);
+                    if !job.reply.is_closed() {
+                        batch.push(job);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        // Coalesce additional arrivals for at most `batch_win` while holding `guard`.
+        if !batch.is_empty() && batch.len() < batch_max && !batch_win.is_zero() {
+            let deadline = tokio::time::Instant::now() + batch_win;
+            while batch.len() < batch_max {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, guard.recv()).await {
+                    Ok(Some(job)) => {
+                        stats.live_queue_depth.fetch_sub(1, Ordering::Relaxed);
+                        if !job.reply.is_closed() {
+                            batch.push(job);
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+    drop(guard);
+    Some(batch)
+}
+
 impl TextEngine {
     pub fn load(cfg: &Config) -> Result<Arc<Self>> {
         let t0 = Instant::now();
@@ -929,45 +984,11 @@ impl TextEngine {
 
             tokio::spawn(async move {
                 loop {
-                    // Wait for the first live item.
-                    let first = {
-                        let mut guard = rx_c.lock().await;
-                        guard.recv().await
-                    };
-                    let Some(first_job) = first else {
+                    let Some(mut batch) =
+                        dequeue_text_batch(&rx_c, &stats_c, batch_max, batch_win).await
+                    else {
                         break;
                     };
-                    stats_c.live_queue_depth.fetch_sub(1, Ordering::Relaxed);
-                    if first_job.reply.is_closed() {
-                        continue;
-                    }
-
-                    let mut batch = Vec::with_capacity(batch_max);
-                    batch.push(first_job);
-
-                    if batch_max > 1 && !batch_win.is_zero() {
-                        let deadline = tokio::time::Instant::now() + batch_win;
-                        while batch.len() < batch_max {
-                            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                            if rem.is_zero() {
-                                break;
-                            }
-                            let next = {
-                                let mut guard = rx_c.lock().await;
-                                tokio::time::timeout(rem, guard.recv()).await
-                            };
-                            match next {
-                                Ok(Some(job)) => {
-                                    stats_c.live_queue_depth.fetch_sub(1, Ordering::Relaxed);
-                                    if !job.reply.is_closed() {
-                                        batch.push(job);
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(_) => break,
-                            }
-                        }
-                    }
 
                     // Drop any callers that disconnected while coalescing.
                     batch.retain(|j| !j.reply.is_closed());
@@ -1207,5 +1228,45 @@ mod tests {
             10.0, 0.0, 0.0,
         ];
         assert!(row_max_non_o_prob(&suspicious, 4, 3, 0) > 0.001);
+    }
+
+    #[tokio::test]
+    async fn multi_worker_dequeue_does_not_deadlock_on_single_request() {
+        let (tx, rx) = mpsc::channel::<QueuedTextJob>(32);
+        let rx_shared = Arc::new(tokio::sync::Mutex::new(rx));
+        let stats = Arc::new(TextStats::new(4, Some(3), true));
+
+        for _ in 0..4 {
+            let rx_c = Arc::clone(&rx_shared);
+            let stats_c = Arc::clone(&stats);
+            tokio::spawn(async move {
+                while let Some(batch) =
+                    dequeue_text_batch(&rx_c, &stats_c, 16, Duration::from_millis(20)).await
+                {
+                    for job in batch {
+                        let _ = job.reply.send(Ok(Vec::new()));
+                    }
+                }
+            });
+        }
+
+        // Let all 4 workers park on `rx_shared` before sending a single lone request.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        stats.live_queue_depth.fetch_add(1, Ordering::Relaxed);
+        tx.send(QueuedTextJob {
+            text: "single lone request".into(),
+            enqueued_at: Instant::now(),
+            reply: reply_tx,
+        })
+        .await
+        .unwrap();
+
+        let res = tokio::time::timeout(Duration::from_millis(500), reply_rx)
+            .await
+            .expect("single request must not deadlock across sibling workers")
+            .unwrap();
+        assert!(res.is_ok());
+        assert_eq!(stats.queue_depth(), 0);
     }
 }
