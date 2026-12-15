@@ -16,8 +16,10 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 nitro_attest = "0.2"
 ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 time = "0.3"
-tokio = { version = "1", features = ["macros", "rt", "net", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [dev-dependencies]

@@ -195,6 +195,11 @@ impl Client {
             .await
     }
 
+    pub async fn metrics(&mut self) -> Result<Bytes> {
+        self.post("/metrics", "application/octet-stream", Bytes::new())
+            .await
+    }
+
     async fn post(&mut self, path: &str, content_type: &str, input: Bytes) -> Result<Bytes> {
         let request = Request::post(path)
             .header("host", "localhost")

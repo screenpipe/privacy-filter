@@ -40,6 +40,12 @@ Resources:
               - Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub '${Artifacts.Arn}/live.tar'
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Screenpipe/NitroPII
   Profile:
     Type: AWS::IAM::InstanceProfile
     Properties:
@@ -110,6 +116,7 @@ Resources:
             After=nitro-enclaves-allocator.service
             Requires=nitro-enclaves-allocator.service
             [Service]
+            Environment=AWS_REGION=${AWS::Region}
             WorkingDirectory=/opt/pii
             ExecStart=/bin/bash /opt/pii/serve.sh
             StandardOutput=journal+console
@@ -169,6 +176,88 @@ Resources:
               - Effect: Allow
                 Action: cloudformation:DescribeStacks
                 Resource: !Ref AWS::StackId
+  MetricsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: Screenpipe-Nitro-PII
+      DashboardBody: !Sub |
+        {"periodOverride":"inherit","widgets":[
+          {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{
+            "title":"Requests per minute","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","TextAttempts"],
+              ["Screenpipe/NitroPII","TextCompleted"],
+              ["Screenpipe/NitroPII","ImageAttempts"],
+              ["Screenpipe/NitroPII","ImageCompleted"]]}},
+          {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{
+            "title":"Failed or rejected per minute","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","TextFailed"],
+              ["Screenpipe/NitroPII","TextRejected"],
+              ["Screenpipe/NitroPII","ImageFailed"],
+              ["Screenpipe/NitroPII","ImageRejected"]]}},
+          {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{
+            "title":"Mean successful request time (ms)","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","TextLatencyUs",{"id":"n0","visible":false}],
+              ["Screenpipe/NitroPII","TextCompleted",{"id":"d0","visible":false}],
+              [{"expression":"n0 / d0 * 0.001","label":"Text"}],
+              ["Screenpipe/NitroPII","ImageLatencyUs",{"id":"n1","visible":false}],
+              ["Screenpipe/NitroPII","ImageCompleted",{"id":"d1","visible":false}],
+              [{"expression":"n1 / d1 * 0.001","label":"Screenshot"}]]}},
+          {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{
+            "title":"Detection activity (%)","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","TextsChanged",{"id":"n0","visible":false}],
+              ["Screenpipe/NitroPII","TextCompleted",{"id":"d0","visible":false}],
+              [{"expression":"n0 / d0 * 100","label":"Text changed"}],
+              ["Screenpipe/NitroPII","ImagesDetected",{"id":"n1","visible":false}],
+              ["Screenpipe/NitroPII","ImageCompleted",{"id":"d1","visible":false}],
+              [{"expression":"n1 / d1 * 100","label":"Screenshots with detections"}]]}},
+          {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{
+            "title":"Mean queue wait (ms)","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","TextQueueUs",{"id":"n0","visible":false}],
+              ["Screenpipe/NitroPII","TextDequeued",{"id":"d0","visible":false}],
+              [{"expression":"n0 / d0 * 0.001","label":"Text"}],
+              ["Screenpipe/NitroPII","ImageQueueUs",{"id":"n1","visible":false}],
+              ["Screenpipe/NitroPII","ImageAdmitted",{"id":"d1","visible":false}],
+              [{"expression":"n1 / d1 * 0.001","label":"Screenshot"}]]}},
+          {"type":"metric","x":12,"y":12,"width":12,"height":6,"properties":{
+            "title":"Mean inference time (ms)","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","TextInferenceUs",{"id":"n0","visible":false}],
+              ["Screenpipe/NitroPII","TextBatches",{"id":"d0","visible":false}],
+              [{"expression":"n0 / d0 * 0.001","label":"Text batch"}],
+              ["Screenpipe/NitroPII","ImageInferenceUs",{"id":"n1","visible":false}],
+              ["Screenpipe/NitroPII","ImageCompleted",{"id":"d1","visible":false}],
+              [{"expression":"n1 / d1 * 0.001","label":"Screenshot"}]]}},
+          {"type":"metric","x":0,"y":18,"width":12,"height":6,"properties":{
+            "title":"Text pressure and errors per minute","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","TextQueueFull"],
+              ["Screenpipe/NitroPII","TextTimeouts"],
+              ["Screenpipe/NitroPII","TextInferenceErrors"]]}},
+          {"type":"metric","x":12,"y":18,"width":12,"height":6,"properties":{
+            "title":"Work at sample time","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","TextQueueDepth"],
+              ["Screenpipe/NitroPII","ImageInFlight"]]}},
+          {"type":"metric","x":0,"y":24,"width":12,"height":6,"properties":{
+            "title":"Screenshot boxes per minute","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","ImageDetections"]]}},
+          {"type":"metric","x":12,"y":24,"width":12,"height":6,"properties":{
+            "title":"Mean detected box area per screenshot (%)","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","ImageBoxAreaBps",{"id":"n0","visible":false}],
+              ["Screenpipe/NitroPII","ImageCompleted",{"id":"d0","visible":false}],
+              [{"expression":"n0 / d0 * 0.01","label":"Sum of boxes, capped per frame"}]]}},
+          {"type":"metric","x":0,"y":30,"width":12,"height":6,"properties":{
+            "title":"Host reports per minute","region":"${AWS::Region}","period":60,"stat":"Sum","view":"timeSeries",
+            "metrics":[
+              ["Screenpipe/NitroPII","ReportingHosts"]]}}
+        ]}
 Outputs:
   SigningKeyArn: {Value: !Ref SigningKeyArn}
   SigningCertParameter: {Value: !Ref SigningCertParameter}

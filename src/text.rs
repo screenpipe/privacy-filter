@@ -236,6 +236,7 @@ pub struct TextFilterStats {
     pub onnx_threads_per_worker: Option<usize>,
     pub attempted: u64,
     pub completed: u64,
+    pub texts_changed: u64,
     pub queue_full: u64,
     pub wait_timeout: u64,
     pub model_unavailable: u64,
@@ -256,6 +257,7 @@ pub struct TextStats {
     dedup_windows: bool,
     attempted: AtomicU64,
     completed: AtomicU64,
+    texts_changed: AtomicU64,
     queue_full: AtomicU64,
     wait_timeout: AtomicU64,
     model_unavailable: AtomicU64,
@@ -284,6 +286,7 @@ impl TextStats {
             dedup_windows,
             attempted: AtomicU64::new(0),
             completed: AtomicU64::new(0),
+            texts_changed: AtomicU64::new(0),
             queue_full: AtomicU64::new(0),
             wait_timeout: AtomicU64::new(0),
             model_unavailable: AtomicU64::new(0),
@@ -318,6 +321,7 @@ impl TextStats {
             onnx_threads_per_worker: self.onnx_threads_per_worker,
             attempted: self.attempted.load(Ordering::Relaxed),
             completed: self.completed.load(Ordering::Relaxed),
+            texts_changed: self.texts_changed.load(Ordering::Relaxed),
             queue_full: self.queue_full.load(Ordering::Relaxed),
             wait_timeout: self.wait_timeout.load(Ordering::Relaxed),
             model_unavailable: self.model_unavailable.load(Ordering::Relaxed),
@@ -1060,6 +1064,9 @@ impl TextEngine {
             &deterministic_spans,
         ));
 
+        if redacted != text {
+            self.stats.texts_changed.fetch_add(1, Ordering::Relaxed);
+        }
         self.stats.completed.fetch_add(1, Ordering::Relaxed);
         Ok(FilterResponse {
             redacted,
