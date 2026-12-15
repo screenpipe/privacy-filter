@@ -27,7 +27,9 @@ nitro-cli build-enclave --docker-uri nitro-pii:latest --output-file target/pii.e
 # Synthetic data only. Run on a Nitro host with 8 vCPUs and 12 GiB reserved:
 # nitro-cli run-enclave --eif-path target/pii.eif --cpu-count 8 --memory 12288 --enclave-cid 42
 # socat TCP4-LISTEN:8443,bind=127.0.0.1,reuseaddr,fork VSOCK-CONNECT:42:8443
-# From another terminal, trust the first certificate only for this test:
-# openssl s_client -connect localhost:8443 -servername localhost </dev/null | openssl x509 >target/peer.pem
-# curl -4 --cacert target/peer.pem https://localhost:8443/text --data-binary 'Email alice@example.com'
-# curl -4 --cacert target/peer.pem https://localhost:8443/image --data-binary @profile.png
+# On the client, set NITRO_PCR0 from trusted build output, never from the relay.
+# Set NITRO_ADDR to the forwarded TCP endpoint (e.g. 127.0.0.1:18443).
+# cargo build --manifest-path nitro/client/Cargo.toml --release --locked
+# echo 'Email alice@example.com' | nitro/client/target/release/nitro-pii-client "$NITRO_ADDR" "$NITRO_PCR0" text
+# nitro/client/target/release/nitro-pii-client "$NITRO_ADDR" "$NITRO_PCR0" image < profile.png
+# cargo test --manifest-path nitro/client/Cargo.toml --release --locked -- --ignored

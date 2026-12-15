@@ -41,9 +41,10 @@ path = "nitro/main.rs"
 required-features = ["nitro"]
 
 [features]
-nitro = ["tokio/io-util", "dep:hyper", "dep:hyper-util", "dep:rcgen", "dep:tokio-rustls", "dep:tokio-vsock"]
+nitro = ["dep:aws-nitro-enclaves-nsm-api", "tokio/io-util", "dep:hyper", "dep:hyper-util", "dep:rcgen", "dep:tokio-rustls", "dep:tokio-vsock"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+aws-nitro-enclaves-nsm-api = { version = "0.5.2", optional = true }
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
 rcgen = { version = "0.13", optional = true }
