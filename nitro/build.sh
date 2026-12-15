@@ -20,16 +20,3 @@ FROM pii-assets
 COPY nitro-pii /app/nitro-pii
 CMD ["/app/nitro-pii"]
 DOCKER
-# The runner only needs Docker. Signing stays in KMS.
-docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-  -v "$PWD":/src -w /src -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
-  -e AWS_SESSION_TOKEN -e AWS_REGION -e AWS_DEFAULT_REGION \
-  public.ecr.aws/amazonlinux/amazonlinux:2023@sha256:99bc9881bd76ec19657089ef9bdb0b1ee600fde223fc0ea17cac37f8cb29331d \
-  bash -euc '
-    dnf install -y aws-nitro-enclaves-cli aws-nitro-enclaves-cli-devel
-    export NITRO_CLI_ARTIFACTS=/tmp/artifacts
-    mkdir -p "$NITRO_CLI_ARTIFACTS"
-    nitro-cli build-enclave --docker-uri nitro-pii:latest --output-file target/pii.eif \
-      --private-key arn:aws:kms:us-east-2:361809382606:key/0afa1eb1-ab89-4cb9-b8e5-442af1fa6bee --signing-certificate nitro/signer.pem
-    nitro-cli describe-eif --eif-path target/pii.eif
-  '

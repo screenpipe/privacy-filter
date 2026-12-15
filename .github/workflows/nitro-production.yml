@@ -31,10 +31,10 @@ jobs:
           docker run --rm -v "$PWD":/build -w /build -v registry:/usr/local/cargo/registry \
             rust:1.94-trixie@sha256:652612f07bfbbdfa3af34761c1e435094c00dde4a98036132fca28c7bb2b165c \
             bash -ec 'cd nitro/client && cargo test --locked --release && cargo build --locked --release'
-      - name: Build and sign enclave
+      - name: Build enclave container
         if: inputs.restore_version == ''
         run: bash nitro/build.sh
-      - name: Deploy and verify production
+      - name: Sign, deploy and verify production
         env:
           RESTORE_VERSION: ${{ inputs.restore_version }}
         run: bash nitro/deploy.sh

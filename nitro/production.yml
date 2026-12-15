@@ -4,6 +4,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: Production privacy-filter, encrypted pass-through to Nitro
 Parameters:
+  SigningKeyArn: {Type: String}
+  SigningCertParameter: {Type: String}
   Image:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
@@ -151,7 +153,10 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: [kms:Sign, kms:GetPublicKey, kms:DescribeKey]
-                Resource: arn:aws:kms:us-east-2:361809382606:key/0afa1eb1-ab89-4cb9-b8e5-442af1fa6bee
+                Resource: !Ref SigningKeyArn
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SigningCertParameter}'
               - Effect: Allow
                 Action: [s3:PutObject,s3:GetObject,s3:GetObjectVersion,s3:AbortMultipartUpload]
                 Resource: !Sub '${Artifacts.Arn}/live.tar'
@@ -165,5 +170,8 @@ Resources:
                 Action: cloudformation:DescribeStacks
                 Resource: !Ref AWS::StackId
 Outputs:
+  SigningKeyArn: {Value: !Ref SigningKeyArn}
+  SigningCertParameter: {Value: !Ref SigningCertParameter}
+  Bucket: {Value: !Ref Artifacts}
   Endpoint: {Value: !GetAtt Endpoint.DNSName}
   Targets: {Value: !Ref Targets}

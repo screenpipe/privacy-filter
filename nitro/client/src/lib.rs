@@ -91,30 +91,30 @@ async fn connect(
     Ok(stream)
 }
 
-fn signer_pcr8() -> Result<Signer> {
-    use ring::digest::{digest, Context, SHA384};
-    let cert = pem::parse(include_bytes!("../../signer.pem"))?;
-    // Nitro extends the initially zero PCR with the digest of the DER certificate.
-    let mut pcr = Context::new(&SHA384);
-    pcr.update(&[0; 48]);
-    pcr.update(digest(&SHA384, cert.contents()).as_ref());
+// Use deployment configuration installed alongside the executable. Never
+// obtain the trusted identity from the peer whose proof we are verifying.
+fn trusted_signer() -> Result<Signer> {
+    let path = std::env::current_exe()?.with_extension("pcr8");
+    let value = std::fs::read_to_string(&path)
+        .with_context(|| format!("missing signer configuration {}", path.display()))?;
+    parse_signer(&value)
+}
+
+fn parse_signer(value: &str) -> Result<Signer> {
     let mut bytes = [0; 48];
-    bytes.copy_from_slice(pcr.finish().as_ref());
+    hex::decode_to_slice(value.trim(), &mut bytes).context("invalid PII signer configuration")?;
+    ensure!(bytes != [0; 48], "empty PII signer");
     Ok(bytes)
 }
 
-fn trusted_signer() -> Result<Signer> {
-    if let Some(value) = option_env!("PII_SIGNER_PCR8") {
-        let mut bytes = [0; 48];
-        hex::decode_to_slice(value, &mut bytes).context("invalid PII signer fingerprint")?;
-        return Ok(bytes);
-    }
-    signer_pcr8()
-}
-
 #[test]
-fn matches_nitro_cli_signing_certificate_measurement() {
-    assert_eq!(hex::encode(signer_pcr8().unwrap()), "fad0b51d5e3bc03f479cbc27c5e198076b52eefdbc8a6b2ad9eab367f50e17a0b488c19e06b7e22b13751b004f9b0cdb");
+fn signer_configuration_is_external_and_fail_closed() {
+    for byte in [1, 2] {
+        let config = hex::encode([byte; 48]);
+        assert_eq!(parse_signer(&config).unwrap(), [byte; 48]);
+    }
+    assert!(parse_signer("").is_err());
+    assert!(parse_signer(&hex::encode([0; 48])).is_err());
 }
 
 /// Keep one client per endpoint for the lifetime of the application.
