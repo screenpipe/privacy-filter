@@ -4,6 +4,7 @@
 
 [package]
 name = "privacy-filter"
+default-run = "privacy-filter"
 version = "0.18.0"
 edition = "2021"
 license = "MIT"
@@ -33,3 +34,18 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[[bin]]
+name = "nitro-pii"
+path = "nitro/main.rs"
+required-features = ["nitro"]
+
+[features]
+nitro = ["tokio/io-util", "dep:hyper", "dep:hyper-util", "dep:rcgen", "dep:tokio-rustls", "dep:tokio-vsock"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
+rcgen = { version = "0.13", optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
+tokio-vsock = { version = "0.7", optional = true }
