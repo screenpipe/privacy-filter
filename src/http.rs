@@ -30,12 +30,19 @@ pub struct AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
+    inference_router(Arc::clone(&state)).merge(
+        Router::new()
+            .route("/health", get(health))
+            .route("/healthz", get(healthz))
+            .with_state(state),
+    )
+}
+
+pub fn inference_router(state: Arc<AppState>) -> Router {
     // Base64 of MAX_IMAGE_BYTES (~20 MB) is ~27 MB; allow 32 MB body so our
     // explicit 413 budget check handles oversized payloads cleanly.
     let body_limit = (state.cfg.max_image_bytes * 4 / 3 + 4 * 1024 * 1024).max(32 * 1024 * 1024);
     Router::new()
-        .route("/health", get(health))
-        .route("/healthz", get(healthz))
         .route("/filter", post(filter_pii))
         .route("/image/detect", post(image_detect))
         .layer(DefaultBodyLimit::max(body_limit))

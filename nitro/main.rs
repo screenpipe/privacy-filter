@@ -6,6 +6,8 @@
 mod config;
 #[path = "../src/crop_verifier.rs"]
 mod crop_verifier;
+#[path = "../src/http.rs"]
+mod http;
 #[path = "../src/role_fusion.rs"]
 mod role_fusion;
 #[path = "../src/text.rs"]
@@ -43,7 +45,7 @@ fn attest(nonce: wire::Nonce, certificate: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     }
 }
 
-use axum::{body::Bytes, extract::DefaultBodyLimit, http::StatusCode, routing::post, Json, Router};
+use axum::{body::Bytes, extract::DefaultBodyLimit, http::StatusCode, routing::post, Json};
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio_rustls::{rustls::ServerConfig, TlsAcceptor};
 use tokio_vsock::{VsockAddr, VsockListener, VMADDR_CID_ANY};
@@ -53,36 +55,40 @@ async fn main() -> anyhow::Result<()> {
     let cfg = config::Config::from_env();
     let text = text::TextEngine::load(&cfg)?;
     let vision = vision::VisionEngine::load(&cfg)?;
-    let app = Router::new()
-        .route(
-            "/text",
-            post(move |input: String| async move {
-                text.filter(&input, false, None)
-                    .await
-                    .map(Json)
-                    .map_err(|e| match e {
-                        text::FilterError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-                        text::FilterError::QueueFull | text::FilterError::WaitTimeout => {
-                            StatusCode::SERVICE_UNAVAILABLE
-                        }
-                        text::FilterError::Inference(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                    })
-            })
-            .layer(DefaultBodyLimit::max(
-                cfg.max_input_chars * char::MAX.len_utf8(),
-            )),
-        )
-        .route(
-            "/image",
-            post(move |png: Bytes| async move {
-                vision
-                    .detect_bytes(png.to_vec(), 0.30, None, None)
-                    .await
-                    .map(Json)
-                    .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
-            })
-            .layer(DefaultBodyLimit::max(cfg.max_image_bytes)),
-        );
+    let app = http::inference_router(Arc::new(http::AppState {
+        cfg: cfg.clone(),
+        text: Some(text.clone()),
+        vision: Some(vision.clone()),
+    }))
+    .route(
+        "/text",
+        post(move |input: String| async move {
+            text.filter(&input, false, None)
+                .await
+                .map(Json)
+                .map_err(|e| match e {
+                    text::FilterError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+                    text::FilterError::QueueFull | text::FilterError::WaitTimeout => {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                    text::FilterError::Inference(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                })
+        })
+        .layer(DefaultBodyLimit::max(
+            cfg.max_input_chars * char::MAX.len_utf8(),
+        )),
+    )
+    .route(
+        "/image",
+        post(move |png: Bytes| async move {
+            vision
+                .detect_bytes(png.to_vec(), 0.30, None, None)
+                .await
+                .map(Json)
+                .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
+        })
+        .layer(DefaultBodyLimit::max(cfg.max_image_bytes)),
+    );
 
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let tls = ServerConfig::builder()
