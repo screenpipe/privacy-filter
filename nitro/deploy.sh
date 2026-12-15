@@ -11,12 +11,14 @@ capacity=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-nam
 mkdir bundle
 if [[ -n ${RESTORE_VERSION:-} ]]; then
   aws s3api get-object --bucket "$bucket" --key live.tar --version-id "$RESTORE_VERSION" live.tar
-  tar xf live.tar -C bundle
+  tar xf live.tar -C bundle ./pii.eif ./revision
 else
-  cp target/pii.eif nitro/client/target/release/nitro-pii-client nitro/{serve.sh,smoke.sh,profile.jpg} bundle/
+  cp target/pii.eif bundle/
   echo "$GITHUB_SHA" >bundle/revision
-  tar cf live.tar -C bundle .
 fi
+cp nitro/client/target/release/nitro-pii-client nitro/{serve.sh,smoke.sh,profile.jpg} bundle/
+echo "$GITHUB_SHA" >bundle/client-revision
+tar cf live.tar -C bundle .
 # Keep the exact immutable S3 version in the run summary for rollback.
 version=$(aws s3api put-object --bucket "$bucket" --key live.tar --body live.tar --query VersionId --output text)
 echo "Deploying bundle $(cat bundle/revision) version $version to $endpoint" | tee -a "$GITHUB_STEP_SUMMARY"

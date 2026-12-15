@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       restore_version:
-        description: Optional S3 bundle version to roll back to (blank deploys main)
+        description: Optional S3 version to restore the signed enclave with the current client (blank builds main)
         type: string
 permissions:
   contents: read
@@ -26,12 +26,11 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::361809382606:role/privacy-filter-nitro-github
           aws-region: us-east-2
-      - name: Test and build Rust service and client
-        if: inputs.restore_version == ''
+      - name: Test and build Rust client
         run: |
           docker run --rm -v "$PWD":/build -w /build -v registry:/usr/local/cargo/registry \
             rust:1.94-trixie@sha256:652612f07bfbbdfa3af34761c1e435094c00dde4a98036132fca28c7bb2b165c \
-            bash -ec 'cargo test --locked && cargo build --manifest-path nitro/client/Cargo.toml --locked --release'
+            bash -ec 'cd nitro/client && cargo test --locked --release && cargo build --locked --release'
       - name: Build and sign enclave
         if: inputs.restore_version == ''
         run: bash nitro/build.sh
