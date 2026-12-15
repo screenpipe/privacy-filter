@@ -22,14 +22,17 @@ CMD ["/app/nitro-pii"]
 DOCKER
 export NITRO_CLI_ARTIFACTS="$PWD/target/nitro-artifacts"
 mkdir -p "$NITRO_CLI_ARTIFACTS"
-nitro-cli build-enclave --docker-uri nitro-pii:latest --output-file target/pii.eif
+nitro-cli build-enclave --docker-uri nitro-pii:latest --output-file target/pii.eif \
+  --private-key "${PII_SIGNING_KEY:?set the PII signing key path or KMS ARN}" \
+  --signing-certificate "${PII_SIGNING_CERT:?set the PII signing certificate path}"
 
-# Synthetic data only. Run on a Nitro host with 8 vCPUs and 12 GiB reserved:
+# Use the same dedicated signer across releases. Build the Rust client once
+# with PII_SIGNER_PCR8 from nitro-cli pcr --signing-certificate "$PII_SIGNING_CERT".
+# cargo build --manifest-path nitro/client/Cargo.toml --release --locked
 # nitro-cli run-enclave --eif-path target/pii.eif --cpu-count 8 --memory 12288 --enclave-cid 42
 # socat TCP4-LISTEN:8443,bind=127.0.0.1,reuseaddr,fork VSOCK-CONNECT:42:8443
-# On the client, set NITRO_PCR0 from trusted build output, never from the relay.
-# Set NITRO_ADDR to the forwarded TCP endpoint (e.g. 127.0.0.1:18443).
-# cargo build --manifest-path nitro/client/Cargo.toml --release --locked
-# echo 'Email alice@example.com' | nitro/client/target/release/nitro-pii-client "$NITRO_ADDR" "$NITRO_PCR0" text
-# nitro/client/target/release/nitro-pii-client "$NITRO_ADDR" "$NITRO_PCR0" image < profile.png
-# cargo test --manifest-path nitro/client/Cargo.toml --release --locked -- --ignored
+# echo 'Email alice@example.com' | nitro/client/target/release/nitro-pii-client localhost:8443 text
+# nitro/client/target/release/nitro-pii-client localhost:8443 image < profile.png
+# One connection for both requests:
+# nitro/client/target/release/nitro-pii-client localhost:8443 text sample.txt image profile.png
+# NITRO_ADDR=localhost:8443 cargo test --manifest-path nitro/client/Cargo.toml --release --locked -- --ignored
