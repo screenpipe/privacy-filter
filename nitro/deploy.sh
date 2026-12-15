@@ -45,8 +45,10 @@ echo "Deploying bundle $(cat bundle/revision) version $version to $endpoint" | t
 if [[ $capacity == 0 ]]; then
   aws autoscaling set-desired-capacity --auto-scaling-group-name "$stack" --desired-capacity 2
 else
+  # The two 16-vCPU hosts fit the Ohio quota. An extra host would exceed it.
+  # Keep one healthy while the replacement passes its attested smoke check.
   refresh=$(aws autoscaling start-instance-refresh --auto-scaling-group-name "$stack" \
-    --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":200,"InstanceWarmup":0,"SkipMatching":false}' \
+    --preferences '{"MinHealthyPercentage":50,"MaxHealthyPercentage":100,"InstanceWarmup":0,"SkipMatching":false}' \
     --query InstanceRefreshId --output text)
   while true; do
     state=$(aws autoscaling describe-instance-refreshes --auto-scaling-group-name "$stack" --instance-refresh-ids "$refresh" --query 'InstanceRefreshes[0]')
