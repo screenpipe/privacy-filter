@@ -263,6 +263,13 @@ pub fn suppress_overlaps(mut regions: Vec<ImageRegion>) -> Vec<ImageRegion> {
     kept
 }
 
+fn vision_candidates(proposals: &[VisionProposal], floor: f32) -> Vec<ImageRegion> {
+    proposals.iter()
+        .filter(|p| p.score >= floor)
+        .map(|p| ImageRegion { bbox: p.bbox, label: p.label, score: p.score })
+        .collect()
+}
+
 impl VisionEngine {
     pub fn load(cfg: &Config) -> Result<Arc<Self>> {
         let t0 = Instant::now();
@@ -427,15 +434,7 @@ impl VisionEngine {
                 self.run_role_fusion(role_mtx, &nms_props, nodes, orig_w, orig_h, threshold)?
             } else {
                 // Role ONNX absent: keep Stage-1 regions + deterministic OS password bounds.
-                let mut regs: Vec<ImageRegion> = nms_props
-                    .into_iter()
-                    .filter(|p| p.score >= threshold.min(STAGE1_PROPOSAL_FLOOR))
-                    .map(|p| ImageRegion {
-                        bbox: p.bbox,
-                        label: p.label,
-                        score: p.score,
-                    })
-                    .collect();
+                let mut regs = vision_candidates(&nms_props, threshold.min(STAGE1_PROPOSAL_FLOOR));
                 regs.extend(forced_a11y_secret_regions(nodes, orig_w, orig_h));
                 regs
             };
@@ -444,7 +443,14 @@ impl VisionEngine {
             } else {
                 fused.retain(|r| r.score >= threshold);
             }
-            suppress_overlaps(fused)
+            // A sparse accessibility tree can veto every real detection. Reuse
+            // the same proposals as the no-context path, including its crop
+            // verifier. Preserve nonempty fusion and forced password regions.
+            if fused.is_empty() && self.role_session.is_some() {
+                self.vision_only(&img, &nms_props, threshold)?
+            } else {
+                suppress_overlaps(fused)
+            }
         } else {
             let prop_floor = if self.crop_session.is_some() {
                 threshold.min(STAGE1_PROPOSAL_FLOOR)
@@ -453,20 +459,7 @@ impl VisionEngine {
             };
             let raw_props = self.infer_all_windows(&img, &windows, prop_floor)?;
             let nms_props = suppress_proposal_overlaps(raw_props, IMAGE_TILE_NMS_IOU);
-            let mut regs: Vec<ImageRegion> = nms_props
-                .into_iter()
-                .map(|p| ImageRegion {
-                    bbox: p.bbox,
-                    label: p.label,
-                    score: p.score,
-                })
-                .collect();
-            if let Some(crop_mtx) = &self.crop_session {
-                regs = self.run_crop_verifier(crop_mtx, &img, regs, threshold)?;
-            } else {
-                regs.retain(|r| r.score >= threshold);
-            }
-            suppress_overlaps(regs)
+            self.vision_only(&img, &nms_props, threshold)?
         };
 
         let detections: Vec<ImageDetection> = regions
@@ -501,6 +494,21 @@ impl VisionEngine {
             width: orig_w,
             height: orig_h,
         })
+    }
+
+    fn vision_only(
+        &self,
+        img: &image::RgbImage,
+        proposals: &[VisionProposal],
+        threshold: f32,
+    ) -> Result<Vec<ImageRegion>> {
+        let regions = if let Some(crop) = &self.crop_session {
+            let candidates = vision_candidates(proposals, threshold.min(STAGE1_PROPOSAL_FLOOR));
+            self.run_crop_verifier(crop, img, candidates, threshold)?
+        } else {
+            vision_candidates(proposals, threshold)
+        };
+        Ok(suppress_overlaps(regions))
     }
 
     fn infer_all_windows(
@@ -762,6 +770,22 @@ impl VisionEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vision_fallback_filters_out_low_score_role_proposals() {
+        let proposals = [0.04, 0.12, 0.86].map(|score| VisionProposal {
+            bbox: [705, 481, 258, 32],
+            label: SpanLabel::Email,
+            score,
+            probs12: [0.0; 12],
+        });
+        let candidates = vision_candidates(&proposals, STAGE1_PROPOSAL_FLOOR);
+        assert_eq!(candidates.len(), 2);
+        let direct = vision_candidates(&proposals, 0.30);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].label, SpanLabel::Email);
+        assert_eq!(direct[0].bbox, [705, 481, 258, 32]);
+    }
 
     #[test]
     fn inference_windows_tiles_1080p_and_keeps_small_whole_frame() {
