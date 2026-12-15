@@ -227,6 +227,8 @@ pub struct TextOnnxWork {
     pub evaluated_windows: u64,
     pub evaluated_tokens: u64,
     pub onnx_calls: u64,
+    pub ensemble_windows: u64,
+    pub ensemble_skipped_windows: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -270,6 +272,8 @@ pub struct TextStats {
     evaluated_windows: AtomicU64,
     evaluated_tokens: AtomicU64,
     onnx_calls: AtomicU64,
+    ensemble_windows: AtomicU64,
+    ensemble_skipped_windows: AtomicU64,
     live_queue_depth: AtomicUsize,
 }
 
@@ -299,6 +303,8 @@ impl TextStats {
             evaluated_windows: AtomicU64::new(0),
             evaluated_tokens: AtomicU64::new(0),
             onnx_calls: AtomicU64::new(0),
+            ensemble_windows: AtomicU64::new(0),
+            ensemble_skipped_windows: AtomicU64::new(0),
             live_queue_depth: AtomicUsize::new(0),
         }
     }
@@ -340,6 +346,8 @@ impl TextStats {
                 evaluated_windows: self.evaluated_windows.load(Ordering::Relaxed),
                 evaluated_tokens: self.evaluated_tokens.load(Ordering::Relaxed),
                 onnx_calls: self.onnx_calls.load(Ordering::Relaxed),
+                ensemble_windows: self.ensemble_windows.load(Ordering::Relaxed),
+                ensemble_skipped_windows: self.ensemble_skipped_windows.load(Ordering::Relaxed),
             },
             dedup_windows: self.dedup_windows,
         }
@@ -358,12 +366,14 @@ struct WorkerSessions {
 struct TextModelShared {
     tokenizer: Tokenizer,
     id2label: Vec<String>,
+    o_label_id: usize,
     token_id_remap: Vec<i64>,
     token_id_unk: i64,
     has_token_type_ids: bool,
     ensemble_has_token_type_ids: bool,
     ensemble_weight: f32,
     ensemble_max_chars: usize,
+    ensemble_min_suspicion: f32,
     window_tokens: usize,
     dedup_windows: bool,
     cls_id: u32,
@@ -445,15 +455,18 @@ impl TextModelShared {
             .map(|s| s.inputs().iter().any(|i| i.name() == "token_type_ids"))
             .unwrap_or(false);
 
+        let o_label_id = id2label.iter().position(|l| l == "O").unwrap_or(0);
         let shared = Self {
             tokenizer,
             id2label,
+            o_label_id,
             token_id_remap,
             token_id_unk,
             has_token_type_ids,
             ensemble_has_token_type_ids,
             ensemble_weight: cfg.text_ensemble_weight,
             ensemble_max_chars: cfg.text_ensemble_max_chars,
+            ensemble_min_suspicion: cfg.text_ensemble_min_suspicion,
             window_tokens: cfg.text_window_tokens,
             dedup_windows: cfg.text_dedup_windows,
             cls_id,
@@ -538,6 +551,8 @@ impl TextModelShared {
         let mut win_preds: Vec<Option<(Vec<usize>, Vec<f32>)>> = vec![None; windows.len()];
         let mut evaluated_windows: u64 = 0;
         let mut evaluated_tokens: u64 = 0;
+        let mut ensemble_windows: u64 = 0;
+        let mut ensemble_skipped_windows: u64 = 0;
         let onnx_calls = by_len.len() as u64;
 
         for (seq_len, w_indices) in by_len {
@@ -593,16 +608,28 @@ impl TextModelShared {
             let n_cls = shape[2];
             let mut raw_lg: Vec<f32> = logits.iter().copied().collect();
 
-            // Blend with 12L-768 companion model on `< ensemble_max_chars` rows!
+            // Blend with 12L-768 companion model on `< ensemble_max_chars` rows when primary
+            // (`v61`) is not ultra-confident `O` on every interior token (`TEXT_ENSEMBLE_MIN_SUSPICION`).
             if let Some(ens_sess) = sessions.ensemble.as_mut() {
-                let ens_row_positions: Vec<usize> = unique_rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, &wi)| windows[wi].use_ensemble)
-                    .map(|(r, _)| r)
-                    .collect();
+                let row_stride = seq_len * n_cls;
+                let min_susp = self.ensemble_min_suspicion;
+                let mut ens_row_positions: Vec<usize> = Vec::new();
+                for (r, &wi) in unique_rows.iter().enumerate() {
+                    if !windows[wi].use_ensemble {
+                        continue;
+                    }
+                    if min_susp > 0.0 {
+                        let row_lg = &raw_lg[r * row_stride..(r + 1) * row_stride];
+                        if row_max_non_o_prob(row_lg, seq_len, n_cls, self.o_label_id) < min_susp {
+                            ensemble_skipped_windows += 1;
+                            continue;
+                        }
+                    }
+                    ens_row_positions.push(r);
+                }
                 if !ens_row_positions.is_empty() {
                     let e_bsz = ens_row_positions.len();
+                    ensemble_windows += e_bsz as u64;
                     let mut e_ids_flat = Vec::with_capacity(e_bsz * seq_len);
                     for &r in &ens_row_positions {
                         e_ids_flat.extend_from_slice(&windows[unique_rows[r]].input_ids);
@@ -626,7 +653,6 @@ impl TextModelShared {
                     let e_raw: Vec<f32> = e_logits.iter().copied().collect();
                     let w_ens = self.ensemble_weight;
                     let w_pri = 1.0 - w_ens;
-                    let row_stride = seq_len * n_cls;
                     for (ei, &r) in ens_row_positions.iter().enumerate() {
                         let dst = &mut raw_lg[r * row_stride..(r + 1) * row_stride];
                         let src = &e_raw[ei * row_stride..(ei + 1) * row_stride];
@@ -680,6 +706,12 @@ impl TextModelShared {
             .evaluated_tokens
             .fetch_add(evaluated_tokens, Ordering::Relaxed);
         stats.onnx_calls.fetch_add(onnx_calls, Ordering::Relaxed);
+        stats
+            .ensemble_windows
+            .fetch_add(ensemble_windows, Ordering::Relaxed);
+        stats
+            .ensemble_skipped_windows
+            .fetch_add(ensemble_skipped_windows, Ordering::Relaxed);
 
         // BIO decode across windows -> merge per source sample.
         let mut per_text: Vec<Vec<(String, usize, usize, Vec<f32>)>> =
@@ -756,6 +788,37 @@ impl TextModelShared {
             .copied()
             .unwrap_or(self.token_id_unk)
     }
+}
+
+/// Maximum non-`O` softmax probability across interior tokens (`1..seq_len-1`),
+/// excluding `<s>` and `</s>`. Used to skip the heavy companion encoder when `v61`
+/// is already ultra-confident `O` on every token (`TEXT_ENSEMBLE_MIN_SUSPICION`).
+#[inline]
+fn row_max_non_o_prob(row_logits: &[f32], seq_len: usize, n_cls: usize, o_id: usize) -> f32 {
+    if seq_len <= 2 || n_cls == 0 || o_id >= n_cls {
+        return 0.0;
+    }
+    let mut max_non_o = 0.0f32;
+    for t in 1..seq_len - 1 {
+        let off = t * n_cls;
+        let slice = &row_logits[off..off + n_cls];
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in slice {
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        let mut sum_exp = 0.0f32;
+        for &v in slice {
+            sum_exp += (v - max_v).exp();
+        }
+        let p_o = (slice[o_id] - max_v).exp() / sum_exp.max(1e-12);
+        let p_non_o = (1.0 - p_o).clamp(0.0, 1.0);
+        if p_non_o > max_non_o {
+            max_non_o = p_non_o;
+        }
+    }
+    max_non_o
 }
 
 fn build_text_session(onnx_path: &Path, num_threads: usize, arena: bool) -> Result<Session> {
@@ -1122,5 +1185,27 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "Alice Smith");
         assert!((merged[0].score - 0.88).abs() < 1e-6);
+    }
+
+    #[test]
+    fn row_max_non_o_prob_gates_clean_vs_suspicious_rows() {
+        // 4 tokens (<s>, t1, t2, </s>), 3 classes (O=0, B-person=1, I-person=2).
+        // Ultra-confident O on interior tokens (10.0 vs 0.0 -> p_non_o ~ 9.1e-5 < 0.001).
+        let clean = vec![
+            0.0, 5.0, 0.0, // <s> ignored
+            10.0, 0.0, 0.0, // t1 ultra-clean O
+            10.0, 0.0, 0.0, // t2 ultra-clean O
+            0.0, 5.0, 0.0, // </s> ignored
+        ];
+        assert!(row_max_non_o_prob(&clean, 4, 3, 0) < 0.001);
+
+        // Mild suspicion on t2 (5.0 vs 0.0 -> p_non_o ~ 0.013 > 0.001).
+        let suspicious = vec![
+            10.0, 0.0, 0.0,
+            10.0, 0.0, 0.0,
+            5.0, 0.0, 0.0,
+            10.0, 0.0, 0.0,
+        ];
+        assert!(row_max_non_o_prob(&suspicious, 4, 3, 0) > 0.001);
     }
 }

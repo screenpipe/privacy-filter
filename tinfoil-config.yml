@@ -18,9 +18,10 @@ containers:
       - ORT_NUM_THREADS: "8"
       - IMAGE_TILE_WORKERS: "5"
       - IMAGE_ORT_NUM_THREADS: "2"
-      - TEXT_BATCH_WORKERS: "2"
-      - TEXT_ORT_NUM_THREADS: "4"
+      - TEXT_BATCH_WORKERS: "4"
+      - TEXT_ORT_NUM_THREADS: "3"
       - TEXT_DEDUP_WINDOWS: "true"
+      - TEXT_ENSEMBLE_MIN_SUSPICION: "0.001"
       - IMAGE_MAX_CONCURRENCY: "4"
       # The 16-vCPU review run completed 1,500 requests at 30 requests/s.
       # Buffer one existing 25-second request window at that tested rate.
