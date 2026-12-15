@@ -9,7 +9,7 @@ gpus: 0
 
 containers:
   - name: privacy-filter
-    image: 'ghcr.io/screenpipe/privacy-filter:0.20.0-cpu.rc1@sha256:7040e6359fff95554ad18162b8cb567811e44f791f91fd8879cc64e8f2cc9142'
+    image: 'ghcr.io/screenpipe/privacy-filter:0.21.0-cpu.rc1@sha256:b991e296f10ad076d4b51e6446437c1e1b450c7198689ca9c90990342ffdc400'
     user: "10001:999"
     env:
       - PORT: "8080"
