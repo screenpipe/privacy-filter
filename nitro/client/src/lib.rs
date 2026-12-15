@@ -122,7 +122,17 @@ fn signer_configuration_is_external_and_fail_closed() {
 pub struct Client {
     addr: String,
     session: Option<Session>,
+    signer: Option<Signer>,
 }
+
+#[derive(Debug)]
+pub struct InferenceStatus(pub u16);
+impl std::fmt::Display for InferenceStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "inference failed: HTTP {}", self.0)
+    }
+}
+impl std::error::Error for InferenceStatus {}
 
 struct Session {
     sender: http1::SendRequest<Full<Bytes>>,
@@ -140,11 +150,23 @@ impl Client {
         Self {
             addr: addr.into(),
             session: None,
+            signer: None,
         }
     }
 
+    /// Use signer metadata supplied by a separately trusted control plane.
+    pub fn with_signer(addr: impl Into<String>, signer: &str) -> Result<Self> {
+        Ok(Self {
+            signer: Some(parse_signer(signer)?),
+            ..Self::new(addr)
+        })
+    }
+
     async fn open(&self) -> Result<Session> {
-        let expected = trusted_signer()?;
+        let expected = match self.signer {
+            Some(signer) => signer,
+            None => trusted_signer()?,
+        };
         let (socket, nonce, document) = challenge(&self.addr).await?;
         let cert = verify(&document, &nonce, &expected)?;
         let stream = connect(socket, cert).await?;
@@ -156,33 +178,46 @@ impl Client {
     }
 
     pub async fn text(&mut self, input: impl Into<Bytes>) -> Result<Bytes> {
-        self.post("/text", input.into()).await
+        self.post("/text", "text/plain", input.into()).await
     }
 
     pub async fn image(&mut self, input: impl Into<Bytes>) -> Result<Bytes> {
-        self.post("/image", input.into()).await
+        self.post("/image", "application/octet-stream", input.into())
+            .await
     }
 
-    async fn post(&mut self, path: &str, input: Bytes) -> Result<Bytes> {
+    pub async fn filter_json(&mut self, input: impl Into<Bytes>) -> Result<Bytes> {
+        self.post("/filter", "application/json", input.into()).await
+    }
+
+    pub async fn detect_json(&mut self, input: impl Into<Bytes>) -> Result<Bytes> {
+        self.post("/image/detect", "application/json", input.into())
+            .await
+    }
+
+    async fn post(&mut self, path: &str, content_type: &str, input: Bytes) -> Result<Bytes> {
         let request = Request::post(path)
             .header("host", "localhost")
+            .header("content-type", content_type)
             .body(Full::new(input))?;
         let mut session = match self.session.take() {
             Some(mut active) => {
                 if active.sender.ready().await.is_ok() {
                     active
                 } else {
-                    self.open().await?
+                    self.open().await.context("Nitro attestation")?
                 }
             }
-            None => self.open().await?,
+            None => self.open().await.context("Nitro attestation")?,
         };
         // Drop on transport failure or cancellation. Never replay an in-flight request.
         let response = session.sender.send_request(request).await?;
         let status = response.status();
         let body = response.into_body().collect().await?.to_bytes();
         self.session = Some(session);
-        ensure!(status.is_success(), "inference failed: {status}");
+        if !status.is_success() {
+            return Err(InferenceStatus(status.as_u16()).into());
+        }
         Ok(body)
     }
 }
