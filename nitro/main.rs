@@ -16,6 +16,10 @@ mod text;
 mod types;
 #[path = "../src/vision.rs"]
 mod vision;
+#[path = "../src/nitro_metrics.rs"]
+mod metrics;
+#[path = "../src/nitro_observe.rs"]
+mod observe;
 mod wire;
 
 use aws_nitro_enclaves_nsm_api::{
@@ -55,6 +59,8 @@ async fn main() -> anyhow::Result<()> {
     let cfg = config::Config::from_env();
     let text = text::TextEngine::load(&cfg)?;
     let vision = vision::VisionEngine::load(&cfg)?;
+    let traffic = Arc::new(observe::Traffic::default());
+    let metrics_app = traffic.clone().router(text.clone(), vision.clone());
     let app = http::inference_router(Arc::new(http::AppState {
         cfg: cfg.clone(),
         text: Some(text.clone()),
@@ -90,6 +96,10 @@ async fn main() -> anyhow::Result<()> {
         .layer(DefaultBodyLimit::max(cfg.max_image_bytes)),
     );
 
+    let app = app.layer(axum::middleware::from_fn(move |req, next| {
+        let traffic = traffic.clone();
+        async move { traffic.record(req, next).await }
+    }));
     let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let tls = ServerConfig::builder()
         .with_no_client_auth()
@@ -102,10 +112,14 @@ async fn main() -> anyhow::Result<()> {
         )?;
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, 8443))?;
+    let metrics = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, 8445))?;
     loop {
-        let (mut socket, _) = listener.accept().await?;
+        let (mut socket, router) = tokio::select! {
+            conn = listener.accept() => (conn?.0, &app),
+            conn = metrics.accept() => (conn?.0, &metrics_app),
+        };
         let acceptor = acceptor.clone();
-        let service = TowerToHyperService::new(app.clone());
+        let service = TowerToHyperService::new(router.clone());
         let certificate = identity.cert.der().to_vec();
         tokio::spawn(async move {
             let mut nonce = wire::Nonce::default();

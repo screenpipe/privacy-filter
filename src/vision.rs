@@ -44,6 +44,7 @@ const IMAGE_TILE_NMS_IOU: f32 = 0.55;
 #[derive(Default)]
 pub struct ImageDetectStats {
     attempted: AtomicU64,
+    admitted: AtomicU64,
     completed: AtomicU64,
     errors: AtomicU64,
     in_flight: AtomicU64,
@@ -59,6 +60,8 @@ pub struct ImageDetectStats {
 pub struct ImageDetectStatsSnapshot {
     pub attempted: u64,
     pub completed: u64,
+    pub admitted: u64,
+    pub masked_area_bps_total: u64,
     pub errors: u64,
     pub in_flight: u64,
     pub queue_wait_us_total: u64,
@@ -71,20 +74,26 @@ pub struct ImageDetectStatsSnapshot {
     pub avg_masked_area_pct: f64,
 }
 
+struct InFlight<'a>(&'a AtomicU64);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl ImageDetectStats {
     pub fn record_attempt(&self) {
         self.attempted.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_in_flight_enter(&self) {
+    fn enter(&self) -> InFlight<'_> {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_in_flight_exit(&self) {
-        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        InFlight(&self.in_flight)
     }
 
     pub fn record_queue_wait_us(&self, us: u64) {
+        self.admitted.fetch_add(1, Ordering::Relaxed);
         self.queue_wait_us_total.fetch_add(us, Ordering::Relaxed);
     }
 
@@ -127,6 +136,8 @@ impl ImageDetectStats {
         let round2 = |v: f64| (v * 100.0).round() / 100.0;
         ImageDetectStatsSnapshot {
             attempted,
+            admitted: self.admitted.load(Ordering::Relaxed),
+            masked_area_bps_total,
             completed,
             errors,
             in_flight,
@@ -381,14 +392,13 @@ impl VisionEngine {
             })?;
         self.stats
             .record_queue_wait_us(t_wait.elapsed().as_micros() as u64);
-        self.stats.record_in_flight_enter();
+        let _in_flight = self.stats.enter();
         let t_inf = Instant::now();
         let engine = Arc::clone(self);
         let res = tokio::task::spawn_blocking(move || {
             engine.detect_bytes_sync(&raw, threshold, labels.as_deref(), ax_nodes.as_deref())
         })
         .await;
-        self.stats.record_in_flight_exit();
         match res {
             Ok(Ok(resp)) => {
                 self.stats
@@ -802,6 +812,10 @@ mod tests {
     fn image_detect_stats_tracks_latency_detections_and_masked_area() {
         let stats = ImageDetectStats::default();
         stats.record_attempt();
+        let guard = stats.enter();
+        assert_eq!(stats.snapshot().in_flight, 1);
+        drop(guard);
+        assert_eq!(stats.snapshot().in_flight, 0);
         stats.record_queue_wait_us(5_000);
         stats.record_success(
             1_500_000,
