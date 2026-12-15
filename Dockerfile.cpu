@@ -28,8 +28,8 @@ ENV PRIVACY_ONLY=true \
     LD_LIBRARY_PATH=/app \
     MODEL_DIR=/opt/model \
     MODEL_ID="screenpipe/pii-redactor:v61_multilingual_sensitive_int8 (qint8-onnx)" \
-    TEXT_ENSEMBLE_MODEL_PATH=/opt/model/v71b_xlmr12_frontier_v2_int8.onnx \
-    TEXT_ENSEMBLE_MODEL_ID="v71b_xlmr12_frontier_v2_int8" \
+    TEXT_ENSEMBLE_MODEL_PATH=/opt/model/v72b_xlmr12_frontier_v3_int8.onnx \
+    TEXT_ENSEMBLE_MODEL_ID="v72b_xlmr12_frontier_v3_int8" \
     TEXT_ENSEMBLE_WEIGHT=0.85 \
     TEXT_ENSEMBLE_MAX_CHARS=450 \
     TEXT_ENSEMBLE_MIN_SUSPICION=0.001 \
@@ -62,9 +62,9 @@ ADD --checksum=sha256:dd71e14a04f1e0f84c76fa5f77e1d4db026b1b7b15192b41b255ca806c
 ADD --checksum=sha256:34ad6fb9d7785e6290657050d72629a4dcd996beea169202c9afae2ec532709e \
     ${TEXT_MODELS_BASE}/remap.json /opt/model/remap.json
 
-# Text PII 12L-768 companion weight (`v71b_xlmr12_frontier_v2_int8`, pinned release asset + SHA-256)
-ADD --checksum=sha256:35c1b7b058e40e2e0abf0aa28e914961d9bef85b94f39c7961bc0e72a7e5cba1 \
-    https://github.com/screenpipe/privacy-filter/releases/download/models-v71b/v71b_xlmr12_frontier_v2_int8.onnx /opt/model/v71b_xlmr12_frontier_v2_int8.onnx
+# Text PII 12L-768 companion weight (`v72b_xlmr12_frontier_v3_int8`, pinned release asset + SHA-256)
+ADD --checksum=sha256:9717e70b4b580fae0f746b242bbfdd331b72af8a08da73ab2dda6d8c087a33d1 \
+    https://github.com/screenpipe/privacy-filter/releases/download/models-v72b/v72b_xlmr12_frontier_v3_int8.onnx /opt/model/v72b_xlmr12_frontier_v3_int8.onnx
 
 # Vision PII V5 stack (`rfdetr_v130a` + zero-text `pii_role_fusion_v4` + Stage-2 zero-OCR `pii_crop_verifier_v8`)
 ARG IMAGE_MODELS_REVISION=b7bf18c28b98e4ab35990787b7af70cb0c186883

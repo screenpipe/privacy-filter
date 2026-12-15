@@ -124,11 +124,11 @@ impl Config {
             ),
             text_ensemble_model_path: env_opt_path(
                 "TEXT_ENSEMBLE_MODEL_PATH",
-                "/opt/model/v71b_xlmr12_frontier_v2_int8.onnx",
+                "/opt/model/v72b_xlmr12_frontier_v3_int8.onnx",
             ),
             text_ensemble_model_id: env_string(
                 "TEXT_ENSEMBLE_MODEL_ID",
-                "v71b_xlmr12_frontier_v2_int8",
+                "v72b_xlmr12_frontier_v3_int8",
             ),
             text_ensemble_weight: env_f32("TEXT_ENSEMBLE_WEIGHT", 0.85).clamp(0.0, 1.0),
             text_ensemble_max_chars: env_usize("TEXT_ENSEMBLE_MAX_CHARS", 450),
