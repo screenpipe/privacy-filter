@@ -117,12 +117,6 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "text_providers": if text_ready { vec!["CPUExecutionProvider"] } else { vec![] },
         "image_providers": if image_ready { vec!["CPUExecutionProvider"] } else { vec![] },
         "pii_gpu_ready": false,
-        "gemma_ready": false,
-        "gemma_model": "gemma4-e4b",
-        "gemma_down_seconds": 0.0,
-        "glm_ready": false,
-        "glm_model": "glm-5.3-flash-reap50-iq3m",
-        "glm_down_seconds": 0.0,
     }))
 }
 

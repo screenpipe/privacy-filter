@@ -29,7 +29,7 @@ pub enum SpanLabel {
 }
 
 impl SpanLabel {
-    /// Wire label name used by `privacy-filter` (`server.py::IMAGE_CLASSES`).
+    /// Wire label name used by `privacy-filter`.
     pub const fn model_name(self) -> &'static str {
         match self {
             SpanLabel::Person => "private_person",
@@ -48,7 +48,7 @@ impl SpanLabel {
         }
     }
 
-    /// 12-class RF-DETR ordering (matches `rfdetr.rs::CLASSES` & `server.py::IMAGE_CLASSES`).
+    /// 12-class RF-DETR ordering.
     pub const VISION_CLASSES: [SpanLabel; 12] = [
         SpanLabel::Person,  // 0
         SpanLabel::Email,   // 1
@@ -147,7 +147,7 @@ fn default_ax_role() -> String {
     "AXGroup".to_string()
 }
 
-/// `POST /filter` request payload (wire-identical to `server.py::FilterRequest`).
+/// `POST /filter` request payload.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FilterRequest {
     pub text: String,
@@ -158,7 +158,7 @@ pub struct FilterRequest {
 }
 
 /// Single detected text PII span (`start`/`end` are Unicode scalar char offsets,
-/// matching Python `str` indexing used by `server.py` and `screenpipe-redact`).
+/// matching Python string indexing).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PiiSpan {
     pub label: String,
@@ -168,7 +168,7 @@ pub struct PiiSpan {
     pub score: f32,
 }
 
-/// `POST /filter` response payload (wire-identical to `server.py::FilterResponse`).
+/// `POST /filter` response payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FilterResponse {
     pub redacted: String,
@@ -343,7 +343,7 @@ fn infer_landmark_from_role(role: &str) -> Option<String> {
     }
 }
 
-/// `POST /image/detect` request payload (wire-identical to `server.py::DetectRequest`).
+/// `POST /image/detect` request payload.
 #[derive(Debug, Clone, Deserialize)]
 pub struct DetectRequest {
     pub image_b64: String,
@@ -363,7 +363,7 @@ pub struct ImageDetection {
     pub score: f32,
 }
 
-/// `POST /image/detect` response payload (wire-identical to `server.py::DetectResponse`).
+/// `POST /image/detect` response payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectResponse {
     pub detections: Vec<ImageDetection>,

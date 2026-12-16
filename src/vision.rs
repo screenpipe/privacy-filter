@@ -5,7 +5,7 @@
 //! Zero-OCR Vision PII Engine:
 //! - Stage 1: `rfdetr_v130a.onnx` (768x768 W16A32, whole-frame + 2x2 tiles + NMS)
 //! - Optional zero-text OS accessibility fusion: `pii_role_fusion_v4.onnx`
-//! - Optional Stage 2 pure-pixel native `1:1` secret verifier: `pii_crop_verifier_v6.onnx`
+//! - Optional secret verification on native-resolution crops.
 //! - Bounded concurrency (`IMAGE_MAX_CONCURRENCY`) so screenshot bursts never starve `/filter`.
 
 use std::path::Path;

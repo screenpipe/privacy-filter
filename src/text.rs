@@ -91,7 +91,7 @@ impl CharIndex {
     }
 }
 
-/// Deterministic credential prefilter matching `server.py::_prefilter_secrets`.
+/// Deterministic credential prefilter.
 pub fn prefilter_secrets(text: &str) -> (String, Vec<PiiSpan>, Vec<usize>) {
     let cidx = CharIndex::new(text);
     let mut spans: Vec<PiiSpan> = Vec::new();
@@ -542,7 +542,7 @@ impl TextModelShared {
             }
         }
 
-        // Group windows by exact sequence length (100% unpadded, identical to `server.py` & `onnx.rs`).
+        // Group windows by exact sequence length to avoid padding.
         let mut by_len: HashMap<usize, Vec<usize>> = HashMap::new();
         for (wi, w) in windows.iter().enumerate() {
             by_len.entry(w.input_ids.len()).or_default().push(wi);

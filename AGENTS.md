@@ -1,27 +1,8 @@
-# AGENTS.md — screenpipe/privacy-filter
+# Working on privacy-filter
 
-Production CPU-only PII inference service running inside a Tinfoil confidential-compute enclave (`POST /filter` for text, `POST /image/detect` for images).
-
-## Single Sources of Truth
-
-- **Upstream model lineage, eval receipts & SHA-256 manifest:** `screenpipe/screenpipe-pii-bench` (`models/release-manifest.json`)
-- **GCS model & dataset lake:** `gs://screenpipe-pii-lake/` (`models/text/`, `models/vision/`)
-- **Desktop Rust runtime:** `screenpipe/screenpipe` (`crates/screenpipe-redact/`)
-- **Public benchmark:** `screenpipe/screenleak`
-
-## Critical Invariants
-
-1. **Reproducible enclave measurements (pin every artifact).** Every model baked into `Dockerfile.cpu` (`build_download.py`, `ADD --checksum=sha256:...`) MUST use an immutable commit SHA and verified SHA-256 digest. Never fetch floating `main` URLs or unverified weights.
-2. **Do not bump `cvm-version` in `tinfoil-config.yml` alongside app semver.** `cvm-version` tracks the Tinfoil guest OS on `iridium-1`; only update `containers[0].image` digest (`ghcr.io/screenpipe/privacy-filter:<semver>@sha256:...`) when releasing a new container build.
-3. **Privacy-only attack surface.** Keep `PRIVACY_ONLY=true` and expose only `/health`, `/filter`, and `/image/detect` in `tinfoil-config.yml`. Do not re-introduce chat or generative model proxy routes.
-4. **Zero OCR & zero raw text in `/image/detect`.** Vision redaction uses `rfdetr_v130a` (whole-frame + 4-tile NMS) plus optional zero-text `pii_role_fusion_v4`. Strip any raw text fields from incoming `ax_nodes` on ingress before fusion, and never add OCR dependencies to `Dockerfile.cpu`.
-5. **Keep training code and benchmark scripts out of this repo.** All training scripts, datasets, and benchmarks belong in `screenpipe/screenpipe-pii-bench`. Whenever you promote a new text or vision checkpoint here, update `screenpipe-pii-bench/models/release-manifest.json` in lockstep.
-6. **File header convention.** Add the standard screenpipe 3-line header to any source file you create or edit.
-
-## Pre-Release Verification
-
-Before opening a PR or triggering the `privacy-filter release` GHCR workflow:
-```bash
-cargo test --locked
-```
-When changing `Dockerfile.cpu` or pinned weights, verify `/app/privacy-filter --smoke` passes inside the built image and confirm the pinned SHA-256s match `screenpipe-pii-bench/models/release-manifest.json` and `crates/screenpipe-redact/`. (Legacy GPU `Dockerfile` retains `server.py` and its Python unittest suite.)
+- Keep `PRIVACY_ONLY=true`. The Tinfoil shim exposes only `/health`, `/filter` and `/image/detect`. Do not add chat or model proxies.
+- Keep image detection OCR-free. Discard raw accessibility text on ingress before role fusion.
+- Pin model downloads in `Dockerfile.cpu` to immutable revisions or versioned release assets and verify SHA-256 digests. Nitro reuses this block.
+- Keep training, datasets and benchmarks in `screenpipe/screenpipe-pii-bench`. Update its `models/release-manifest.json` with each checkpoint promotion and check hashes against `screenpipe/screenpipe/crates/screenpipe-redact/`.
+- For container releases, change the image reference in `tinfoil-config.yml`. The guest OS has its own `cvm-version`.
+- Preserve the standard three-line source header. Run `cargo test --locked` before a PR or release. For CPU image or weight changes, also verify `/app/privacy-filter --smoke` inside the built image.

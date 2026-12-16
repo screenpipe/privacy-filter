@@ -5,8 +5,7 @@
 //! Zero-text V4 OS accessibility role/context feature extractor and post-processor
 //! for local ONNX image redaction (`RfdetrRedactor`).
 //!
-//! Matches `privacy-filter/role_fusion.py` (`featurize_frame_v46` +
-//! `pii_role_fusion_v4_8.onnx`) bit-for-bit:
+//! Role fusion tensor shapes:
 //! - `box_feats`: `[1, 96, 108]`
 //! - `node_feats`: `[1, 192, 42]`
 //! - `rel_feats`: `[1, 96, 192, 6]`

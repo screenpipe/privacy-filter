@@ -1,11 +1,5 @@
-.git
-.gitignore
-.venv
-__pycache__
-*.pyc
-.env
-.env.*
-.DS_Store
-/target
-README.md
-tinfoil-config.yml
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
