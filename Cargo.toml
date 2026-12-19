@@ -32,6 +32,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 ring = { version = "0.17", optional = true }
 http-body-util = { version = "0.1", optional = true }
 
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+time = { version = "0.3", features = ["formatting"], optional = true }
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
@@ -48,7 +51,7 @@ path = "nitro/main.rs"
 required-features = ["nitro"]
 
 [features]
-gcp = ["tokio/io-util", "dep:hyper", "hyper/client", "dep:hyper-util", "dep:rcgen", "dep:tokio-rustls", "dep:http-body-util", "dep:ring"]
+gcp = ["dep:ureq", "dep:time", "tokio/io-util", "dep:hyper", "hyper/client", "dep:hyper-util", "dep:rcgen", "dep:tokio-rustls", "dep:http-body-util", "dep:ring"]
 nitro = ["dep:aws-nitro-enclaves-nsm-api", "tokio/io-util", "dep:hyper", "dep:hyper-util", "dep:rcgen", "dep:tokio-rustls", "dep:tokio-vsock"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
