@@ -145,9 +145,16 @@ pub async fn serve(cfg: Config) -> Result<()> {
         text.ensemble_model_id.is_some() && vision.has_role_fusion() && vision.has_crop_verifier(),
         "incomplete privacy-filter model set"
     );
-    let app = enclave::router(cfg, text, vision);
+    let traffic = Arc::new(crate::observe::Traffic::default());
+    let app = enclave::router(cfg.clone(), text.clone(), vision.clone());
+    let observer = traffic.clone();
+    let app = app.layer(axum::middleware::from_fn(move |req, next| {
+        let observer = observer.clone();
+        async move { observer.record(req, next).await }
+    }));
     let first = issue().await?;
     let listener = TcpListener::bind(("0.0.0.0", 8443)).await?;
+    crate::gcp_monitoring::start(traffic, text, vision, cfg.batch_max_size);
     listen(app, listener, first, issue).await
 }
 

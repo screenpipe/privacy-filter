@@ -11,16 +11,18 @@
 //! - `--smoke`: load baked ONNX models and run full end-to-end `/healthz`, `/health`, `/filter`,
 //!   and `/image/detect` (512x512, 1512x948, and AXSecureTextField password node) verification.
 
-#[cfg(test)]
+#[cfg(any(feature = "gcp", test))]
 #[path = "nitro_metrics.rs"]
 mod metrics;
-#[cfg(test)]
+#[cfg(any(feature = "gcp", test))]
 #[path = "nitro_observe.rs"]
 mod observe;
 #[cfg(feature = "gcp")]
 mod enclave;
 #[cfg(feature = "gcp")]
 mod gcp;
+#[cfg(feature = "gcp")]
+mod gcp_monitoring;
 mod config;
 mod crop_verifier;
 mod http;
