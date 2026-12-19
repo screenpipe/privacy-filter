@@ -72,10 +72,6 @@ ADD --checksum=sha256:dd71e14a04f1e0f84c76fa5f77e1d4db026b1b7b15192b41b255ca806c
 ADD --checksum=sha256:34ad6fb9d7785e6290657050d72629a4dcd996beea169202c9afae2ec532709e \
     ${TEXT_MODELS_BASE}/remap.json /opt/model/remap.json
 
-# Text PII 12L-768 companion weight (`v72b_xlmr12_frontier_v3_int8`, pinned release asset + SHA-256)
-ADD --checksum=sha256:9717e70b4b580fae0f746b242bbfdd331b72af8a08da73ab2dda6d8c087a33d1 \
-    https://github.com/screenpipe/privacy-filter/releases/download/models-v72b/v72b_xlmr12_frontier_v3_int8.onnx /opt/model/v72b_xlmr12_frontier_v3_int8.onnx
-
 # Vision PII V5 stack (`rfdetr_v130a` + zero-text `pii_role_fusion_v4` + Stage-2 zero-OCR `pii_crop_verifier_v8`)
 ARG IMAGE_MODELS_REVISION=b7bf18c28b98e4ab35990787b7af70cb0c186883
 ARG IMAGE_MODELS_BASE=https://raw.githubusercontent.com/screenpipe/privacy-filter/${IMAGE_MODELS_REVISION}
@@ -89,6 +85,14 @@ ADD --checksum=sha256:ef6b7ae61489ca6237a28124cd142c51dd9fb7532519000d0f95b25f25
 RUN chown -R appuser:appuser /app /opt/model /opt/rfdetr_v130a.onnx /opt/pii_role_fusion_v4.onnx /opt/pii_crop_verifier_v8.onnx
 
 FROM models AS gcp
+# Match the serving Nitro ensemble (6471f1b). Its companion ran on every
+# eligible window before the confidence gate was added to the CPU release.
+ENV TEXT_ENSEMBLE_MODEL_PATH=/opt/model/v69c_xlmr12_frontier_int8.onnx \
+    TEXT_ENSEMBLE_MODEL_ID="v69c_xlmr12_frontier_int8" \
+    TEXT_ENSEMBLE_WEIGHT=0.75 \
+    TEXT_ENSEMBLE_MIN_SUSPICION=0
+ADD --checksum=sha256:0ad7afdd4acde04e30a8a02173471e58d8044fce4fc7944e7b947ecf18e725ed \
+    https://github.com/screenpipe/privacy-filter/releases/download/models-v69c/v69c_xlmr12_frontier_int8.onnx /opt/model/v69c_xlmr12_frontier_int8.onnx
 COPY --from=gcp-builder /out/ /app/
 LABEL tee.launch_policy.allow_cmd_override="false" tee.launch_policy.log_redirect="never"
 EXPOSE 8443/tcp
@@ -96,6 +100,11 @@ RUN /app/privacy-filter --smoke
 ENTRYPOINT ["/app/privacy-filter"]
 
 FROM models AS cpu
+# Text PII 12L-768 companion weight (`v72b_xlmr12_frontier_v3_int8`, pinned release asset + SHA-256)
+ADD --checksum=sha256:9717e70b4b580fae0f746b242bbfdd331b72af8a08da73ab2dda6d8c087a33d1 \
+    https://github.com/screenpipe/privacy-filter/releases/download/models-v72b/v72b_xlmr12_frontier_v3_int8.onnx /opt/model/v72b_xlmr12_frontier_v3_int8.onnx
+
+RUN chown appuser:appuser "$TEXT_ENSEMBLE_MODEL_PATH"
 COPY --from=builder /out/ /app/
 RUN /app/privacy-filter --smoke
 
