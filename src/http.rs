@@ -6,6 +6,7 @@
 //! - `GET  /health`
 //! - `GET  /healthz` (container loopback healthcheck)
 //! - `POST /filter`
+//! - `POST /filter/batch` (dedicated raw-upload image)
 //! - `POST /image/detect`
 
 use std::sync::Arc;
@@ -42,14 +43,24 @@ pub fn inference_router(state: Arc<AppState>) -> Router {
     // Base64 of MAX_IMAGE_BYTES (~20 MB) is ~27 MB; allow 32 MB body so our
     // explicit 413 budget check handles oversized payloads cleanly.
     let body_limit = (state.cfg.max_image_bytes * 4 / 3 + 4 * 1024 * 1024).max(32 * 1024 * 1024);
-    Router::new()
+    let router = Router::new()
         .route("/filter", post(filter_pii))
-        .route("/image/detect", post(image_detect))
+        .route("/image/detect", post(image_detect));
+    let router = if cfg!(feature = "gcp") && std::env::var("RAW_PII_BATCH").as_deref() == Ok("1") {
+        router.route("/filter/batch", post(filter_batch))
+    } else {
+        router
+    };
+    router
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }
 
-fn json_error(status: StatusCode, detail: impl Into<String>, extra_headers: &[(&str, &str)]) -> Response {
+fn json_error(
+    status: StatusCode,
+    detail: impl Into<String>,
+    extra_headers: &[(&str, &str)],
+) -> Response {
     let mut headers = HeaderMap::new();
     for &(k, v) in extra_headers {
         if let (Ok(name), Ok(val)) = (
@@ -77,7 +88,10 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         .unwrap_or(false);
 
     let (queue_depth, text_stats) = match &state.text {
-        Some(t) => (t.stats.queue_depth(), serde_json::to_value(t.stats.snapshot()).unwrap_or(json!({}))),
+        Some(t) => (
+            t.stats.queue_depth(),
+            serde_json::to_value(t.stats.snapshot()).unwrap_or(json!({})),
+        ),
         None => (0, json!({})),
     };
     let image_stats = match &state.vision {
@@ -85,8 +99,16 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         None => json!({}),
     };
 
-    let text_provider = if text_ready { Some("CPUExecutionProvider") } else { None };
-    let image_provider = if image_ready { Some("CPUExecutionProvider") } else { None };
+    let text_provider = if text_ready {
+        Some("CPUExecutionProvider")
+    } else {
+        None
+    };
+    let image_provider = if image_ready {
+        Some("CPUExecutionProvider")
+    } else {
+        None
+    };
 
     let text_ensemble_model = state
         .text
@@ -156,8 +178,14 @@ async fn filter_pii(
         .await
     {
         Ok(resp) => Json(resp).into_response(),
-        Err(FilterError::TooLarge(msg)) => json_error(StatusCode::PAYLOAD_TOO_LARGE, msg, &[]),
-        Err(FilterError::QueueFull) => json_error(
+        Err(error) => filter_error(error),
+    }
+}
+
+fn filter_error(error: FilterError) -> Response {
+    match error {
+        FilterError::TooLarge(msg) => json_error(StatusCode::PAYLOAD_TOO_LARGE, msg, &[]),
+        FilterError::QueueFull => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "text filter queue overloaded",
             &[
@@ -165,7 +193,7 @@ async fn filter_pii(
                 ("Retry-After", "2"),
             ],
         ),
-        Err(FilterError::WaitTimeout) => json_error(
+        FilterError::WaitTimeout => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "text filter queue wait timed out",
             &[
@@ -173,11 +201,62 @@ async fn filter_pii(
                 ("Retry-After", "2"),
             ],
         ),
-        Err(FilterError::Inference(msg)) => json_error(
+        FilterError::Inference(msg) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("inference error: {msg}"),
             &[("x-screenpipe-text-pii-error", "inference_error")],
         ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct BatchFilterRequest {
+    texts: Vec<String>,
+    labels: Vec<String>,
+}
+
+async fn filter_batch(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchFilterRequest>,
+) -> Response {
+    let Some(engine) = &state.text else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "model not loaded yet", &[]);
+    };
+    let labels = Arc::new(req.labels);
+    let mut texts = req.texts.into_iter();
+    let mut response = Vec::new();
+    // Schedule at most one configured model batch at a time. All inputs
+    // share the signed label policy, but offsets are per independent input.
+    let batch_size = state.cfg.batch_max_size.min(state.cfg.text_queue_max_size);
+    loop {
+        let mut jobs = tokio::task::JoinSet::new();
+        for (index, text) in texts.by_ref().take(batch_size).enumerate() {
+            let (engine, labels) = (Arc::clone(engine), Arc::clone(&labels));
+            jobs.spawn(async move {
+                engine
+                    .filter(&text, true, Some(&labels))
+                    .await
+                    .map(|filtered| (index, filtered.spans))
+            });
+        }
+        if jobs.is_empty() {
+            return Json(response).into_response();
+        }
+        let mut group = vec![Vec::new(); jobs.len()];
+        while let Some(result) = jobs.join_next().await {
+            match result {
+                Ok(Ok((index, spans))) => group[index] = spans,
+                Ok(Err(error)) => return filter_error(error),
+                Err(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "text batch worker failed",
+                        &[],
+                    )
+                }
+            }
+        }
+        response.extend(group);
     }
 }
 

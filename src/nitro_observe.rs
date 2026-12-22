@@ -18,7 +18,7 @@ pub struct Traffic {
 impl Traffic {
     pub async fn record(&self, req: Request, next: Next) -> Response {
         let counters = match req.uri().path() {
-            "/filter" | "/text" => &self.text,
+            "/filter" | "/filter/batch" | "/text" => &self.text,
             "/image/detect" | "/image" => &self.image,
             _ => return next.run(req).await,
         };
